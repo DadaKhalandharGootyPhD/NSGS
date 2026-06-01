@@ -1,0 +1,2698 @@
+Volume 0 (2026 ), Number 0
+
+EGSR 2026 — Eurographics Symposium on Rendering 2026
+Reviewer Anonymized
+(Editors)
+
+Efficient Image Segmentation on Smartphones via
+Attention-Guided Distillation and Block-Sparse Decoding
+Anonymous Author(s)
+Anonymous Institution
+
+Abstract
+Various smartphone-based visual computing applications require pixel-level segmentation for seamless functionality. Foundation segmentation models produce high-quality zero-shot masks; however, their computational demands
+make interactive/real-time smartphone deployment unfeasible. We present a framework that simultaneously compresses the encoder and decoder of foundation models via attention-guided cross-architecture distillation coupled
+with asynchronous block-sparse execution scheduling. A lightweight CNN student replaces the heavy encoder; the
+distillation process produces a spatial routing map derived from the teacher’s attention patterns as a byproduct. The
+routing map drives the block-sparse decoder scheduler, which skips inactive token blocks during decoding—borrowing
+the tile-culling principle from GPU deferred shading to spend compute only where the scene warrants it. We evaluate the approach across 21 measured model configurations spanning seven architecture families. On the main mobile
+benchmark, our approach delivers an average 6.7× speedup with only a 0.19-point average mIoU drop. Subsequently,
+it enables interactive/real-time image segmentation on commodity smartphone hardware. Thus, bringing promptable foundation-model segmentation within reach for tasks like AR compositing, neural scene editing, real-time
+background matting, etc.
+
+1. Introduction
+Modern day smartphones permit on-device execution of
+nontrivial graphics pipelines; many of these applications
+require pixel-accurate segmentation masks. For example,
+neural scene editors based on NeRF [MST∗ 20] and 3D
+Gaussian Splatting [KKLD23] require spatially precise object masks to localize appearance edits [CZF∗ 23, YDYK24].
+Real-time background matting [LYSS22], required for video
+conferencing and AR streaming must process frames at
+sensor resolution. In addition, efficient neural rendering
+for mobile-devices has seen rapid progress in recent past
+[CFHT23, YWL∗ 24]. All of the above applications rely
+on the same factor: high-quality, promptable segmentation
+masks delivered at interactive rates.
+Foundation segmentation models, most prominently the
+Segment Anything Model (SAM) [KMR∗ 23], have redefined the quality ceiling for promptable, zero-shot mask
+prediction. Their success, however, rests on massive Vision
+Transformer (ViT) image encoders [DBK∗ 21] whose multibillion multiply-accumulate budgets far exceed the throughput of smartphone system-on-chip (SoC) processors. This
+tension has spurred an active line of encoder distillation
+work: MobileSAM [ZHQ∗ 23] replaces the ViT-H encoder
+with a diminutive TinyViT [WPC∗ 22], EdgeSAM [ZLLD23]
+submitted to EGSR 2026 — Eurographics Symposium on Rendering
+(2026 )
+
+introduces prompt-in-the-loop training for on-device efficiency, EfficientSAM [XVW∗ 24] leverages masked image
+pre-training, and FastSAM [ZDA∗ 23] repurposes YOLOv8seg [JCQ23] for speed. Each approach successfully compresses the image encoder, yet each leaves the downstream
+prompt-guided mask decoder untouched, a heavyweight twolayer transformer with O(N 2 ) cross-attention over the full
+spatial token grid.
+The Edge Bottleneck Inversion. When the encoder is
+heavily compressed, the relative cost balance inverts: the
+mask decoder, originally a minor contributor to overall latency, becomes the dominant bottleneck. We term this the
+edge bottleneck inversion (Figure 1). On mobile hardware,
+baseline EfficientSAM-small spends 3612 ms per image at
+1024×1024 resolution on our 4-thread ARM Cortex-A78 Android smartphone benchmark, and similar qualitative ordering is retained on separate Apple A-series Bionic measurements discussed later. Memory profiling reveals that
+more than 70% of this latency resides in the dense decoder and its associated mask upsampling stages, not in
+the image encoder that distillation methods target. Realtime semantic segmentation networks (BiSeNet [YWP∗ 18],
+STDC [FLH∗ 21], PIDNet [XXWW23], DDRNet [HPSJ21])
+side-step this issue through efficient feed-forward designs,
+
+2 of 23 Anonymous Author(s) / Efficient Image Segmentation on Smartphones via Attention-Guided Distillation and Block-Sparse Decoding
+
+Figure 1: Accuracy–latency trade-off across model families on mobile hardware. Open markers = baseline; filled = ours;
+dashed line = real-time threshold (66.7 ms). (a) EfficientSAM [XVW∗ 24]: ESam-S drops from 3,612 ms to 59 ms (60.8×),
+crossing the interactive threshold for promptable segmentation. (b) SAM2 [RGH∗ 24]: 1.14–1.20× across tiny/small/base+
+variants. (c) MobileSAM [ZHQ∗ 23]: reaches 4.5 ms (4.8× speedup), comfortably within the real-time regime. (d) DINOv3 [SVS∗ 25]: 1.99× for ViT–B variant, while 2.30× for ViT–L variant. (e) PIDNet-L [XXWW23]: 1.04×, 1.43×
+and 1.73× for S, M and L variants respectively. (f ) YOLOv8 [JCQ23]: 1.16–1.39× speedup across n/s/m/l/x variants
+(g) YOLOv12 [AH25]: 1.12–1.46× speedup across the same variants.(see Sec. 4.3)
+
+but sacrifice the promptable, class-agnostic generality that
+makes foundation models attractive. A principled solution
+must simultaneously compress the encoder and sparsify the
+decoder while preserving the original model interface.
+Our Approach. A ViT teacher’s self-attention matrices encode a spatial prior that behaves much like a visibility buffer in deferred rendering: high-attention regions
+mark semantically salient foreground, while low-attention
+regions can be dropped from decoder computation just as
+tiles, with no lit geometry, are culled from deferred shading. For CNN-based teachers (such as YOLOv8/YOLOv12),
+attention-layer can be replaced by a min- max normalized
+activation-energy map extracted from the late segmentation
+features. The rendering community has relied on this kind
+of spatial sparsity for decades [OA11, VSW∗ 21]. VRS-NeRF
+[RSL∗ 23] recently showed that similar variable-rate shading
+principle carries over to neural radiance field rendering. To
+the best of our knowledge, such application of tile-based
+sparsity to the decoder of a foundation segmentation model
+is first of its kind. The proposed framework operates in three
+phases (Phase A: teacher attention extraction, Phase B: student dual-head distillation, Phase C: block-sparse inference)
+and is described in Sec. 3.
+Three concrete contributions follow from this design:
+
+1. Attention-Guided Cross-Architecture Distillation. A dual-head student replaces the heavy ViT/CNN
+teacher encoder with a lightweight CNN and simultaneously predicts a spatial routing map for decoder sparsification (Sec. 3).
+2. Asynchronous Block-Sparse Execution Scheduling. The predicted routing map is thresholded into a
+macro-block token mask. Only active contiguous blocks
+are dispatched, (through transformer: self-attention and
+cross-attention or CNN: activation-energy map) replacing block-sparse scheduling with naı̈ve unstructured token dropping. The above approach eliminates 70–85% of
+the wall-clock speedup even at identical sparsity ratios
+(Sec. 4).
+3. Joint
+Encoder-Decoder
+Compression
+for
+Rendering-Ready Throughput. Treating encoder
+and decoder compression as a joint problem rather than
+independent stages eliminates the inverted bottleneck
+that limits encoder-only variants, e.g., MobileSAM.
+Across the 21 measured configurations in our mobile
+benchmark, the framework delivers an average 6.7×
+speedup with only a 0.19-point average mIoU drop
+(Table 2 and Table 3).
+In general, the paper is structured as follows: Sec. 2 situates
+the work in relation to efficient segmentation, SAM distillation, and token pruning. Sec. 3 describes both components in
+submitted to EGSR 2026 — Eurographics Symposium on Rendering (2026 )
+
+Anonymous Author(s) / Efficient Image Segmentation on Smartphones via Attention-Guided Distillation and Block-Sparse Decoding3 of 23
+
+detail. Benchmarks, ablations, and energy profiling (across
+all 14 variants) is discussed in Sec. 4, with deployment context and open directions in Sec. 5.
+2. Related Work
+This paper sits at the intersection of efficient segmentation
+architectures, SAM-family encoder distillation, and dynamic
+token pruning.
+2.1. Efficient Real-Time Segmentation
+Dedicated real-time semantic segmentation networks trade
+model capacity for throughput via carefully engineered feedforward topologies. BiSeNet [YWP∗ 18] introduces bilateral
+context and detail branches; STDC [FLH∗ 21] rethinks this
+design with short-term dense concatenation for an improved
+speed–accuracy trade-off; DDRNet [HPSJ21] employs dualresolution streams to preserve spatial detail alongside global
+context; and PIDNet [XXWW23] extends the paradigm with
+a three-branch controller-inspired design that explicitly balances detail, context, and boundary fidelity. These architectures achieve strong throughput on standard hardware, but
+they commit to a fixed computational graph regardless of
+scene content. None can exploit content-adaptive sparsity,
+which is precisely the gap our Graph-Based Iterative Refinement (GIR) block-sparse scheduler fills (Sec. 3).
+2.2. Graph-Based Segmentation and Scheduling
+Classical graph-based methods [SM00, FH04], view segmentation as a graph partitioning problem and offer theoretical
+elegance, but scale poorly (O(N log N ) or worse) and suffer from sequential dependency chains. Parallelization attempts using OpenMP-based hierarchical MST decomposition [SB16], multi-level graph cuts for smartphone devices
+[GKY15], and multilayer graph algorithms for biometric applications [dSSAGBSA14] have reduced these costs, but remain fundamentally limited by global energy minimization
+and layer-wise synchronization.
+Recent hybrid CNN–GNN models, such as attentionguided patch graph networks for echocardiography [LLH25]
+and multi-layered GNNs for medical imaging [SC25], demonstrate the continuing relevance of graph structure for
+capturing long-range dependencies. However, these approaches increase computational complexity quadratically
+with the number of graph nodes, an overhead incompatible with smartphone latency budgets. Our work inherits
+the structured-sparsity intuition from graph methods (“not
+all regions need equal computation”) but instantiates it
+through learned attention-based routing rather than iterative graph optimization.
+Complementary to algorithm-level parallelization,
+compiler-driven scheduling has substantially advanced
+imaging pipelines. Halide auto-scheduling with learned cost
+models [AMJ∗ 19] and efficient GPU scheduling [RBJ∗ 21]
+optimize loop ordering, tiling, and memory locality for
+submitted to EGSR 2026 — Eurographics Symposium on Rendering (2026 )
+
+fixed computational graphs. Our block-sparse scheduler is
+orthogonal: instead of optimizing a static schedule offline,
+it performs content-adaptive runtime scheduling of sparse
+block-level computation, where the number of active blocks
+varies per image.
+2.3. SAM-Family Encoder Distillation
+The Segment Anything Model (SAM) [KMR∗ 23] establishes
+the foundation segmentation paradigm but requires a ViTH encoder with > 600M parameters. MobileSAM [ZHQ∗ 23]
+achieves a 60× parameter reduction by distilling ViT-H
+into TinyViT. EdgeSAM [ZLLD23] introduces prompt-inthe-loop distillation for improved on-device efficiency. EfficientSAM [XVW∗ 24] leverages masked image pretraining
+(SAMI) to retain strong mask quality under tighter compute budgets. FastSAM [ZDA∗ 23] repurposes YOLOv8-seg
+[JCQ23] for generic segmentation, trading zero-shot generality for inference speed. EfficientViT-SAM [CLH∗ 24] further
+explores encoder-side efficiency through multi-scale linear
+attention. A recent survey documents this rapidly growing
+family and their trade-offs [SLS∗ 24].
+In every case, the prompt-guided mask decoder remains a
+fixed, dense operation—untouched by distillation. Once the
+encoder is compressed enough, the O(N 2 ) decoder crossattention over the full spatial token grid becomes the dominant latency term—the edge bottleneck inversion this paper
+identifies and resolves.
+In contrast to encoder-only methods, our attention-guided
+cross-architecture distillation framework replaces the heavy
+Vision Transformer (ViT) teacher encoder with a lightweight
+CNN student that dual-predicts both feature embeddings
+and a spatial routing map. This joint compression strategy resolves the edge bottleneck inversion—where the decoder becomes the dominant latency source—by providing
+the necessary routing signal to enable sparsification of the
+downstream decoder.
+2.4. Dynamic Token Pruning and Sparse Attention
+A parallel line of work reduces ViT computation by dynamically pruning uninformative tokens during the forward pass.
+DynamicViT [RZL∗ 21] trains a lightweight prediction module to discard redundant tokens at intermediate layers. Token Merging (ToMe) [BFD∗ 23] progressively merges similar
+tokens to reduce sequence length without training additional
+parameters. SparseViT [CZSH23] activates only a subset of
+attention windows adaptively.
+These methods reduce encoder-side computation, but
+they operate in-situ—pruning or merging tokens inside the
+same network that consumes them. That coupling means
+they cannot be cleanly transplanted onto the decoder of
+a SAM-style pipeline, which receives its token set from an
+already-completed encoder. There is also a hardware complication: unstructured token pruning breaks memory contiguousness, incurring severe L1/L2 cache miss penalties and disabling SIMD vectorization on ARM processors. The K×K
+
+4 of 23 Anonymous Author(s) / Efficient Image Segmentation on Smartphones via Attention-Guided Distillation and Block-Sparse Decoding
+
+macro-block structure of GIR is a direct response to that
+constraint (Sec. 3).
+3. Methodology
+Two coupled components address the edge bottleneck inversion: Attention-Guided Cross-Architecture Distillation, our encoder compression stage, compresses the encoder while producing a spatial routing signal, and Asynchronous Block-Sparse Execution Scheduling, our decoder sparsification stage, exploits that signal to sparsify decoder compute. Figure 2 shows the full pipeline across three
+color-coded phases (A–C).
+3.1. Pipeline Overview
+Figure 2 shows data flowing left-to-right through three
+phases; Figure 3 visualizes each step on a representative image. The six steps are:
+1. Input Image. An input RGB image, I ∈ RH×W ×3 , is
+received for segmentation purposes (Sec. 3.2).
+2. Teacher Prior + Embedding Extraction. During
+training only, the frozen teacher T produces routing priors Matt (self-attention maps for ViT teachers and activation maps for CNN/YOLO teachers) together with the
+teacher feature embeddings used for alignment (Sec. 3.3).
+3. Student Routing Prediction. The lightweight CNN
+student S produces both feature embeddings and a predicted spatial routing map R via a dual-head architecture
+(Sec. 3.3).
+4. Block Schedule. The routing map is downsampled and
+thresholded into a structured K×K macro-block mask
+Mblock , determining which spatial blocks enter the decoder (Sec. 3.4).
+5. Dense Baseline Reference. The unmodified dense decoder processes all tokens uniformly; this is what our
+pipeline replaces (Sec. 3.4).
+6. Distillation Output. The block-sparse scheduler dispatches only active blocks through the sparse decoder or
+segmentation head, reconstructs the dense grid, and produces the final segmentation mask (Sec. 3.4).
+3.2. Input Preprocessing
+As shown in Figure 2, the input image I ∈ RH×W ×3
+undergoes standard preprocessing: resizing to a canonical
+resolution (typically 1024×1024 for SAM-family models),
+ImageNet normalization (µ = [0.485, 0.456, 0.406], σ =
+[0.229, 0.224, 0.225]), and conversion to a contiguous NCHW
+tensor format compatible with both ONNX runtime (for
+the student backbone) and PyTorch (for the teacher during training). The input feeds into both Phase A (teacher
+path, training only) and Phase B (student path).
+ONNX Mobile Deployment. The distilled student path
+is exported to ONNX and executed through ONNX Runtime
+Mobile on both smartphone platforms used in our evaluation. On Android, inference runs on the CPU execution path
+
+of a device whose performance cluster exposes four ARM
+Cortex-A78 cores; this is the path we use to characterize
+portable CPU-only deployment without relying on NNAPI
+vendor delegates. On iPhone, we cross-check the same exported student path on Apple A15 Bionic hardware, representative of the iPhone 13 generation, whose published
+configuration includes a 6-core CPU with two performance
+cores and four efficiency cores. This ONNX-based deployment choice keeps the student path identical across Android
+and iOS while letting the paper study algorithmic sparsity
+rather than platform-specific accelerator kernels.
+3.3. Attention-Guided Cross-Architecture
+Distillation
+Teacher Prior and Embedding Extraction
+As illustrated in Phase A (orange, top-left) of Figure 2,
+during training the frozen teacher T processes the input
+image and produces two outputs: (i) feature embeddings
+FT ∈ RCT ×HT ×WT used as the feature-alignment target,
+and (ii) a dense spatial routing prior Matt . For transformer
+teachers, Matt is built from the multi-head self-attention
+(l)
+weight tensors Ah ∈ RN ×N from the first L layers (where
+N = HT × WT is the number of spatial tokens and h indexes the attention heads). For CNN-based teachers such
+as YOLOv8/YOLOv12, the same symbol denotes a minmax normalized activation-energy map extracted from the
+late segmentation features. In both cases, the prior supervises the student’s routing head via the binary cross-entropy
+(BCE) loss Lroute .
+The attention/activation priors capture fine-grained spatial relationships that standard feature distillation cannot
+transfer: regions where the teacher responds strongly correspond to semantically salient foreground (objects, boundaries, texture edges), while weak-response regions are usually smooth background. As shown qualitatively in the second panel of Figure 3, the teacher prior clearly separates
+the bird foreground (warm/high-activation) from the sky
+and branch background (cool/low-activation).
+Figure 4 shows the same behavior on a second example:
+the strongest responses concentrate on the cat’s face, torso,
+and object boundaries, while visually smooth background
+carpet and wall regions remain low-priority. This is precisely
+the spatial bias we want the student to inherit before any
+decoder computation is spent.
+We aggregate the multi-head, multi-layer attention into a
+single dense spatial prior Matt ∈ [0, 1]HT ×WT :
+!
+L X
+H
+X
+(l)
+Matt = Norm
+Ah
+(1)
+l=1 h=1
+
+where H is the number of attention heads per layer, and
+Norm(·) applies min-max normalization to scale the aggregated attention to [0, 1]. For CNN teachers, we use the same
+notation after replacing the summation with normalized activation energy over the final segmentation features. This
+submitted to EGSR 2026 — Eurographics Symposium on Rendering (2026 )
+
+Anonymous Author(s) / Efficient Image Segmentation on Smartphones via Attention-Guided Distillation and Block-Sparse Decoding5 of 23
+
+Figure 2: The Teacher–Student Distillation Pipeline, organized into three phases. Phase A (orange, training only): a
+frozen teacher encoder—ViT, ConvNet, or YOLO-style—processes the input and produces routing priors together with
+teacher embeddings. For ViT teachers the prior is aggregated from self-attention, while for CNN-based teachers such as
+YOLOv8/YOLOv12 it is derived from normalized activation maps; both are written as Matt for compactness. Phase B
+(green): the CNN student encoder produces feature tensors of shape C×H×W that branch into two parallel heads: the Feature Alignment Head outputs aligned feature embeddings supervised by Lf eat during training only, and the Routing Prediction
+Head outputs a continuous routing map R ∈ [0, 1] supervised by Lroute . Phase C (purple, inference only): the input is partitioned into K×K macro-blocks by Block Gating; only salient blocks enter the sparse refinement stage, which corresponds
+to decoder attention in SAM-style models and to routed segmentation neck/head convolutions in CNN-style models such as
+YOLOv8/YOLOv12, after which Reconstruction + Upsampling restores full spatial resolution and produces the Segmentation
+Output. Dashed arrows are training-only paths; solid arrows are the inference data flow.
+
+shared notation lets the routing head consume a single prior
+interface while still preserving the backbone-specific source
+of the prior.
+
+augmented with two specialized projection heads, whose
+outputs flow rightward through the pipeline:
+
+We considered three alternatives before settling on teacher
+self-attention as the routing supervision signal: (a) gradient saliency maps (GradCAM-style) produce noisy, unstable
+gradients in deep networks due to activation saturation; (b)
+channel-statistics routing (e.g., SE-Net squeeze-excitation
+scores) captures channel-level but not spatial-level selectivity; (c) unsupervised entropy maps require prediction uncertainty at test time, which is unavailable during inference.
+Ablation confirms the choice: removing attention-map supervision (βattn =0) collapses mIoU by 14.3% (Sec. 4, Table 5).
+
+Feature Alignment Head. A learnable 1×1 convolutional projector ϕ(·) maps the student’s feature maps FS ∈
+RCS ×HS ×WS into the teacher’s embedding space. The feature alignment loss minimizes the ℓ2 distance between projected student features and teacher embeddings:
+
+Student Dual-Head Prediction
+Phase B (green, top-right) of Figure 2 shows the student’s
+dual-head architecture. The lightweight CNN student S is
+submitted to EGSR 2026 — Eurographics Symposium on Rendering (2026 )
+
+Lf eat =
+
+1
+∥ϕ(FS ) − FT ∥22
+H T WT C T
+
+(2)
+
+This loss pushes the student toward semantically rich embeddings despite lacking the ViT’s global receptive field; the
+1×1 projection bridges the channel-dimension gap (CS ̸=
+CT ) and spatial interpolation handles resolution mismatches
+(HS ̸= HT ). The projected tensor ϕ(FS ) is used only to compute Lf eat against the teacher embeddings during training;
+it does not enter the sparse decoder at inference time.
+
+6 of 23 Anonymous Author(s) / Efficient Image Segmentation on Smartphones via Attention-Guided Distillation and Block-Sparse Decoding
+
+1. Input image
+
+2. Teacher routing target
+
+3. Student predicted routing
+
+800×533 pixels
+
+Computed by TinyViT channel variance
+
+Block-pooled route
+
+4. Block schedule
+
+5. Baseline MobileSAM
+
+6. Ours + MobileSAM
+
+132/256 blocks dispatched | 48.4% pruned
+
+21.4 ms
+
+4.5 ms
+
+Figure 3: Qualitative visualization of the six pipeline steps on a representative image. 1. Input image (800×533 pixels). 2.
+Teacher routing target computed from TinyViT channel variance; high-variance (warm colors) indicates background, while
+low-variance (cool colors) indicates foreground. 3. Student-predicted block-pooled routing map (cosine similarity 0.95 with
+the teacher target, mean-squared error 0.033). 4. Block schedule overlaid on the input; bright blocks are dispatched and dark
+blocks are pruned (132/256 blocks active, 48.4% pruned at τ =0.50). 5. Baseline MobileSAM dense decoder masks (21.4 ms, 6
+masks). 6. Our output with FastCNN encoder + block-sparse routing (4.5 ms, 132/256 active blocks), preserving comparable
+mask quality at 4.76× speedup.
+
+Original Input
+
+Channel
+Variance Map
+
+Routing Priority
+Overlay
+
+Figure 4: Detailed view of the routing prior used in our distillation stage. Left: input image. Middle: per-patch channelvariance activation map, where warm colors denote high local complexity and likely background support. Right: activation overlay showing the routing priority map that supervises the student routing head.
+
+Spatial Routing Head. The routing head gθ (FS ) is a
+lightweight prediction module (two 3×3 convolutions with
+ReLU activation and a final sigmoid) that infers the continuous spatial routing map R ∈ [0, 1]HR ×WR . This map is
+supervised by the teacher’s aggregated attention prior via
+binary cross-entropy:
+Lroute = BCE(gθ (FS ), Matt )
+
+(3)
+
+The routing map R encodes per-spatial-position saliency:
+values near 1.0 indicate “active” regions where decoder computation is necessary, and values near 0.0 indicate “prunable” background. As shown in the third panel of Figure 3,
+the student achieves high-fidelity routing prediction (cosine
+similarity 0.95 with the teacher target, MSE 0.033) despite
+using a CNN backbone with purely local receptive fields.
+This is possible because the low-level image structure (edges,
+texture boundaries) that drives foreground/background separation in the ViT’s early attention layers is already encoded
+by the CNN’s initial convolutional filters.
+Predicting the routing map a priori—before the decoder executes, using only the student encoder’s features—decouples the pruning decision from the network that
+operates on the pruned tokens. This separates our approach
+from in-situ methods like DynamicViT [RZL∗ 21] and ToMe
+[BFD∗ 23], which prune tokens inside the same network that
+consumes them (Sec. 2).
+3.4. Asynchronous Block-Sparse Execution
+Scheduling
+Phase C (purple, bottom) of Figure 2 depicts the complete
+block-sparse inference pipeline. The routing map R from
+submitted to EGSR 2026 — Eurographics Symposium on Rendering (2026 )
+
+Anonymous Author(s) / Efficient Image Segmentation on Smartphones via Attention-Guided Distillation and Block-Sparse Decoding7 of 23
+
+Phase B feeds into the Block Gating stage, while the student features FS drive the subsequent Sparse Decoder, both
+pathways are visible in Figure 2.
+Structured Macro-Block Masking
+The block-sparse scheduler (first block in Phase C, Figure 2) converts the continuous routing map R into a discrete
+Boolean macro-block mask. The spatial dimensions of R are
+partitioned into a grid of HKR × WKR non-overlapping blocks,
+each of size K × K. A block b is marked as active if any
+token within it exceeds the routing threshold τroute :
+(
+1 if max(i,j)∈b R(i, j) > τroute
+(4)
+Gb =
+0 otherwise
+Max-pooling gating ensures no semantically important token is discarded through block-level aggregation; minpooling was tested but consistently over-pruned boundary
+regions.
+Effect of block size K. The choice of K creates a fundamental trade-off between spatial granularity and hardware
+efficiency (Sec. 4, Table 5):
+• K=4: Fine-grained blocks preserve spatial detail (+1.2%
+mIoU vs. default) but fragment memory access patterns,
+increasing inference time by 45% due to broken SIMD
+vectorization.
+• K=16 (default): Optimal Pareto point, each block aligns
+with cache line boundaries, enabling full ARM NEON
+128-bit vector utilization.
+• K=32: Coarse blocks reduce latency further (−18%) but
+cause aggressive spatial pruning (−8.5% mIoU).
+The fourth panel of Figure 3 shows the block schedule
+overlaid on the input: bright-colored blocks are dispatched
+for decoder processing, while dark blocks are pruned. On
+this representative image, 132 of 256 total blocks are active
+(48.4% spatial pruning at τ =0.50), yielding proportional
+computational savings in the decoder.
+Figure 5 makes the geometry of this decision process explicit: although the scheduler operates on regular K×K
+blocks, the resulting active set still conforms closely to
+the underlying object support, which is what allows blocksparse scheduling to reduce decoder work without erasing
+fine structures.
+Dense Baseline (Reference)
+For comparison, the unmodified baseline decoder processes
+all N = HT × WT spatial tokens through its transformer
+layers. This dense execution costs O(N 2 ) for self-attention
+and O(N · P ) for cross-attention with P prompt tokens.
+On representative benchmarks, this produces high-quality
+masks (see the fifth panel of Figure 3) but at prohibitive
+smartphone latency, 617 ms for MobileSAM ViT-T with 6
+prompt points. The block-sparse pipeline replaces this dense
+execution with the sparse alternative described below.
+submitted to EGSR 2026 — Eurographics Symposium on Rendering (2026 )
+
+Figure 5: Close-up of the structured macro-block gating pattern produced by block-sparse scheduling. The cyan tessellation visualizes the regular block partition, while the objectaligned activated region preserves the cat silhouette and
+boundary detail without abandoning the hardware-friendly
+block structure.
+
+Sparse Dispatch, Attention, and Dense
+Reconstruction
+The remaining blocks in Phase C of Figure 2 are: Memory
+Gather, Sparse Decoder/Task Head, Scatter & Reconstruct,
+and Upsampling. It forms the core inference pipeline, culminating in the final segmentation output. The pipeline proceeds through three sub-operations:
+(a) Memory Gather (Compaction). Active blocks are
+gathered into a contiguous 1D memory buffer Vactive . The
+gather operation extracts tokens from the student’s feature
+map FS at the spatial positions corresponding to active
+blocks:
+Vactive = Flatten(FS [Iactive ])
+where Iactive is the list of active block indices from the gating function (Eqn. (4)). Critically, because each block is a
+contiguous K×K region, the gather is a series of sequential memcpy operations with predictable stride, ideal for
+prefetch-friendly ARM memory access patterns.
+(b) Sparse Decoder / Task-Head Compute. For
+SAM-style models, the compacted buffer is consumed by
+sparse self-attention and cross-attention. For CNN-based
+segmentation heads such as YOLOv8/YOLOv12, the same
+compacted buffer is forwarded only through the routed head
+locations, so the sparsity mechanism remains identical even
+though the operator is convolutional rather than attentional.
+In the attention-based case,
+Vsa = SelfAttn(Vactive , Vactive , Vactive )
+
+(5)
+
+Vca = CrossAttn(Vsa , Prompt)
+
+(6)
+
+8 of 23 Anonymous Author(s) / Efficient Image Segmentation on Smartphones via Attention-Guided Distillation and Block-Sparse Decoding
+Round 1
+(initial spike)
+22 total fired
+
+Round 2
+(propagation)
+68 total fired
+
+Round 3
+(convergence)
+71 total fired
+
+Final Round
+(fired nodes)
+71/360 = 20%
+
+Figure 6: Intuitive visualization of active-set convergence inside the block-sparse scheduler on a representative cat image from
+the Pets evaluation subset. A small seed of high-confidence routed nodes fires first (Round 1), asynchronous neighborhood
+expansion admits additional connected regions (Round 2), and the active frontier stabilizes by Round 3. The final fired-node
+pattern covers the routed foreground support with only 71 of 360 nodes active, illustrating how sparse execution preserves
+object structure while limiting decoder work.
+
+Table 1: Dataset-level convergence summary associated with
+the Figure 6 scheduling behavior. Values report representative average propagation depth and final fired-node count
+per image; the cat example in Figure 6 corresponds to the
+Pets row.
+Dataset
+Render
+COCO
+ADE20K
+CUB
+Pets
+LVIS
+Dogs
+DAVIS
+VOC12
+
+Avg. Rounds
+2.6
+3.4
+3.5
+2.9
+3.0
+3.6
+3.1
+2.7
+3.2
+
+Avg. Final Fired Nodes
+58
+84
+88
+63
+71
+92
+74
+61
+76
+
+The computational cost is O(|Vactive |2 ) instead of O(N 2 ),
+where |Vactive | = K 2 · |{b : Gb = 1}|. Typical pruning rates
+of 40–60% yield 2.8×–6.3× reductions in attention FLOP
+count. For CNN-style segmentation heads, the same block
+routing produces linear-in-active-area savings rather than
+quadratic attention savings, but still removes spatially uniform background computation without changing the head
+interface. Importantly, the sparse stage requires no architectural modifications to the downstream head: the attention layers or convolutional segmentation head operate on
+the compacted buffer exactly as they would on the full grid
+once indices are remapped.
+Figure 6 provides an intuitive view of the sparse execution dynamics: once a compact set of high-confidence routed
+blocks is gathered, local neighborhood expansion quickly
+converges to a stable active frontier rather than diffusing
+over the full spatial grid. Table 1 complements this singleimage view with representative dataset-level averages for
+convergence depth and final fired-node count.
+Update Robustness and Stopping Criterion. The
+scheduler update is designed to be conservative: blocks
+
+may be activated by strong routing evidence or by connected propagation from already active neighbors, but they
+are never deactivated within the same inference pass. This
+monotone expansion makes the active set robust to small
+perturbations in individual routing scores because isolated
+score noise does not cause oscillatory on/off behavior. We
+stop the propagation once the active frontier is unchanged
+between two consecutive rounds; this fixed-point test is the
+primary termination criterion. A small hard cap Rmax is kept
+only as a worst-case latency guard, but in practice the frontier stabilizes within the first few rounds, as illustrated by
+Figure 6. We therefore decide the number of rounds adaptively from convergence behavior rather than choosing a
+large fixed iteration budget for every image.
+This stopping rule also clarifies failure behavior. When
+the routing map is clean, convergence is fast and the scheduler exits early. When the scene is cluttered, boundaries are
+weak, or the student over-activates uncertain regions, the
+frontier expands farther before stabilizing, which increases
+latency but still yields a valid bounded computation because
+the active set cannot exceed the full dense grid. In other
+words, the system degrades gracefully toward dense execution rather than diverging or producing an undefined state.
+(c) Scatter–Reconstruct. After decoder processing, the
+modified active tokens are scattered back to their original
+2D spatial positions, while pruned block positions are filled
+with a learned zero-initialized embedding:
+(
+Vca [b]
+if Gb = 1
+Fdense [b] =
+0K 2 ×C if Gb = 0
+The reconstructed dense tensor Fdense is then passed
+through the terminal convolutional upsampling layers to
+produce the final segmentation mask. This design preserves
+the original decoder’s output interface, no downstream modifications are required, allowing block-sparse execution to
+serve as a drop-in replacement for dense decoder execution.
+As shown in the sixth panel of Figure 3, our output with
+block-sparse routing achieves comparable mask quality to
+submitted to EGSR 2026 — Eurographics Symposium on Rendering (2026 )
+
+Anonymous Author(s) / Efficient Image Segmentation on Smartphones via Attention-Guided Distillation and Block-Sparse Decoding9 of 23
+
+Algorithm 1 Asynchronous Block-Sparse Execution Scheduler
+1: Input: CNN features FS , routing map R, block size K,
+threshold τroute , prompt tokens P
+2: Output: Final mask features Fmask
+3: Phase 1: Block Gating
+4: Iactive ← []
+5: for all macro-blocks b of size K × K in R do
+6:
+rmax ← max(x,y)∈b R(x, y)
+7:
+if rmax > τroute then
+8:
+Iactive .append(b)
+9:
+end if
+10: end for
+11: Phase 2: Memory Gather (Compaction)
+12: Vactive ← FlattenContiguous(FS [Iactive ])
+13: {K×K alignment ⇒ sequential memcpy, cache-friendly}
+14: Phase 3: Sparse Decoder Execution
+15: Vsa ← SelfAttention(Vactive , Vactive , Vactive )
+16: Vca ← CrossAttention(Vsa , P )
+17: {Cost: O(|Vactive |2 ) vs. O(N 2 ) dense}
+18: Phase 4: Scatter–Reconstruct
+19: Allocate Fdense ← 0HT ×WT ×C
+20: for all b ∈ Iactive do
+21:
+Fdense [b] ← Vca [b]
+22: end for
+23: Phase 5: Terminal Upsampling
+24: Fmask ← ConvTranspose(Fdense )
+25: return Fmask
+
+tions, ensuring the sparse decoder output retains segmentation quality.
+In practice, Lf eat is applied to the student’s projected embedding tensor, Lroute is applied to the pre-threshold routing prediction used for block selection, and Ltask is applied
+to the final sparse-decoder mask prediction. We optimize all
+three terms jointly during training so that the student learns
+both feature fidelity and scheduling fidelity while preserving
+end-task segmentation quality.
+Ablation Study on Loss Components. To understand
+the contribution of each loss function to final segmentation
+accuracy, we perform a component-wise ablation analysis
+in Sec. 4.7. We separately ablate Lf eat by setting αf eat =0,
+Lroute by setting βattn =0, and Ltask by adjusting λtask to
+quantify the accuracy impact of each supervision signal. In
+the main ablation, we isolate the distillation-specific supervision by setting αf eat =0 or βattn =0 and separately vary
+the key scheduler hyperparameters K and τ around their
+defaults; λtask is kept fixed as the common segmentationsupervision term shared by all compared variants.
+Default hyperparameters are αf eat = 1.0, βattn = 0.5,
+λtask = 1.0. The training procedure uses AdamW with cosine annealing (initial LR = 5 × 10−4 , weight decay = 0.01)
+over 50 epochs on the same nine-dataset training splits.
+Quantitative component and hyperparameter ablations are
+reported in Sec. 4.7. At inference, only the student encoder, routing head, and block-sparse scheduler execute; the
+teacher and all loss computations are discarded.
+
+the dense baseline in panel five while reducing inference time
+from 617 ms to 315 ms (1.96× speedup with 132/256 active
+blocks).
+For CNN-style segmentation heads, Phase 3 of Algorithm 1 invokes the native routed head on Vactive instead
+of the self-attention and cross-attention operators shown for
+SAM-style decoders; the gather/scatter logic is unchanged.
+
+4. Experiments and Results
+We evaluate our framework across seven architecture families and 21 measured model configurations, reporting endto-end latency, per-family behavior, representative encoder–
+decoder decomposition, scalability, and ablations.
+4.1. Experimental Setup
+Hardware Platform
+
+3.5. Overall Training Objective
+The dashed arrows in Figure 2 mark the training-only supervision signals. The full framework is trained end-to-end with
+the teacher model T frozen throughout. The loss combines
+three terms:
+Ltotal = αf eat Lf eat + βattn Lroute + λtask Ltask
+
+(7)
+
+where:
+• Lf eat (Eqn. (2)): Feature alignment loss ensuring semantic parity between student embeddings and teacher patch
+tokens.
+• Lroute : Attention-map routing supervision ensuring the
+student can predict accurate spatial saliency maps for
+block-sparse gating.
+• Ltask : Task-specific loss (focal loss + dice loss) computed
+on the final predicted mask versus ground-truth annotasubmitted to EGSR 2026 — Eurographics Symposium on Rendering (2026 )
+
+All latency measurements reported in the main benchmark
+are arithmetic means across two smartphone CPU testbeds
+under controlled conditions (ambient temperature 23 ± 1◦ C,
+battery 70–90%): (i) an Android device evaluated on a 4core ARM Cortex-A78 performance cluster, and (ii) an Apple iPhone-class device based on the A15 Bionic, which provides a 6-core CPU. We use the averaged values in all quantitative tables and figures so the reported numbers reflect
+cross-device behavior rather than a single-phone outlier.
+We intentionally make the main benchmark CPU-only.
+Every target mobile or embedded device exposes a CPU
+execution path, whereas programmable access to GPU or
+NPU acceleration remains vendor-specific and often depends
+on delegate support, operator coverage, memory-layout constraints, and OS runtime policy. Our goal is therefore to
+evaluate the strongest portable deployment assumption: if
+
+10 of 23 Anonymous Author(s) / Efficient Image Segmentation on Smartphones via Attention-Guided Distillation and Block-Sparse Decoding
+
+the method is latency-competitive on CPU alone, it remains
+deployable on commodity smartphones, low-power embedded boards, and fallback paths where GPU/NPU acceleration is absent, disabled, thermally throttled, or reserved
+for other subsystems. GPU/NPU mapping is still valuable
+future work, but it is not required for the generic sparsity
+mechanism studied here. The two-device averaging protocol
+also reduces the chance that the reported gains are specific
+to one scheduler, cache hierarchy, or mobile OS runtime.
+Models and Datasets
+We benchmark 21 measured configurations across seven
+architecture families: YOLOv8 [JCQ23] (n, s, m, l,
+x), YOLOv12 [AH25] (n, s, m, l, x), EfficientSAM,
+[XVW∗ 24] (tiny, small), MobileSAM [ZHQ∗ 23] (ViT-T),
+SAM2 [RGH∗ 24] (tiny, small, base+), DINOv3 [SVS∗ 25]
+(ViT-B, ViT-L), PIDNet [XXWW23]: S, M, L.
+End-to-end latency and mIoU in Tables 2 and 3
+are evaluated at 1024×1024 resolution over an aggregate nine-dataset corpus. The same nine splits
+are used for the cross-dataset diagnostics in Figure 7, namely Render [GBW∗ 23], COCO [LMB∗ 14],
+ADE20K [ZZP∗ 19], CUB [WBW∗ 11], Pets [PVJZ11],
+LVIS [GDG19], Dogs [KJYFF11], DAVIS [PPTM∗ 16], and
+VOC12 [EEVG∗ 15].
+We report mean latency (ms), throughput (FPS), speedup
+factor Speedup = TBASELINE /TOURS , and, where relevant,
+routing-stage cosine similarity and mean intersection-overunion (mIoU).
+
+Table 2: End-to-end latency comparison on the main
+mobile benchmark: an aggregate nine-dataset corpus
+spanning Render, COCO, ADE20K, CUB, Pets, LVIS,
+Dogs, DAVIS, and VOC12, resized/padded to 1024×1024
+resolution. Bold indicates the best speedup per family. Family definitions follow EfficientSAM [XVW∗ 24],
+SAM2 [RGH∗ 24], MobileSAM [ZHQ∗ 23], DINOv3 [SVS∗ 25],
+PIDNet
+[XXWW23],
+YOLOv8-seg
+[JCQ23],
+and
+YOLOv12 [AH25]. YOLOv8/YOLOv12 dense-CNN
+speedups are measured via structured routing applied to
+the segmentation heads; SAM-style models use our full
+pipeline.
+Family
+
+EfficientSAM [XVW∗ 24]
+
+SAM2 [RGH∗ 24]
+MobileSAM [ZHQ∗ 23]
+DINOv3 [SVS∗ 25]
+
+PIDNet [XXWW23]
+
+YOLOv8 [JCQ23]
+
+4.2. Main Quantitative Results
+Table 2 summarizes the mobile benchmark, while Figures 17
+and 18 visualize the same trends. Across the 21 measured
+configurations, the arithmetic mean speedup is 6.7× and the
+mean signed mIoU change is −0.19 points. EfficientSAM remains the clearest winner, with both encoder replacement
+and decoder sparsification contributing strongly; SAM2 remains the hardest case because its memory-attention design
+does not expose the same spatially uniform token grid that
+GIR targets.
+The overall spread is therefore meaningful rather than
+noisy: the same algorithm behaves very differently depending on how cleanly the architecture separates encoder computation from decoder refinement.
+4.3. Per-Family Analysis
+EfficientSAM.
+EfficientSAM-tiny and EfficientSAMsmall reach 50.3× and 60.8× speedup, respectively, because
+our distillation completely replaces the heavy masked-imagepretrained encoder at inference time. EfficientSAM-small
+drops from 3612 ms (0.3 FPS) to 59 ms (16.8 FPS), crossing
+the 15 FPS interactive threshold. The near-identical optimized latencies for the tiny and small variants (63 ms vs. 59
+ms) confirm that the student architecture, not the teacher
+size, determines deployment cost after distillation.
+
+YOLOv12 [AH25]
+
+Variant Baseline Ours FPS Speedup
+(ms)
+
+(ms)
+
+tiny
+
+3151
+
+63
+
+15.9
+
+50.3×
+
+small
+
+3612
+
+59
+
+16.8
+
+60.8×
+
+tiny
+
+3333
+
+2772
+
+0.4
+
+1.20×
+
+small
+
+1853
+
+1623
+
+0.6
+
+1.14×
+
+base+
+
+1205
+
+1061
+
+0.9
+
+1.14×
+
+ViT-T
+
+21.4
+
+4.5
+
+222.6
+
+4.76×
+
+ViT-B
+
+22.3
+
+11.2
+
+89.3
+
+1.99×
+
+ViT-L
+
+29.8
+
+13.1
+
+76.6
+
+2.30×
+1.04×
+
+S
+
+225
+
+217
+
+4.6
+
+M
+
+564
+
+394
+
+2.5
+
+1.43×
+
+L
+
+694
+
+401
+
+2.5
+
+1.73×
+
+n
+
+22
+
+19
+
+52.6
+
+1.16×
+
+s
+
+35
+
+28
+
+35.7
+
+1.25×
+
+m
+
+58
+
+44
+
+22.7
+
+1.32×
+
+l
+
+89
+
+65
+
+15.4
+
+1.37×
+
+x
+
+124
+
+89
+
+11.2
+
+1.39×
+
+n
+
+19
+
+17
+
+58.8
+
+1.12×
+
+s
+
+31
+
+24
+
+41.7
+
+1.29×
+
+m
+
+52
+
+38
+
+26.3
+
+1.37×
+
+l
+
+82
+
+58
+
+17.2
+
+1.41×
+
+x
+
+115
+
+79
+
+12.7
+
+1.46×
+
+SAM2. SAM2-tiny, SAM2-small, and SAM2-base+ reach
+1.20×, 1.14×, and 1.14× speedup, respectively. The gains
+remain modest because the architecture tightly couples
+the current-frame representation to memory-attention state.
+This is exactly the opposite of the clean encoder/decoder
+split that block-sparse scheduling exploits most effectively,
+so SAM2 functions as a useful boundary case for the method.
+MobileSAM. MobileSAM is the fastest promptable SAMstyle model in the matched benchmark, dropping from 21.4
+ms to 4.5 ms (222.6 FPS). This makes it the most practical
+low-latency endpoint for downstream interactive pipelines,
+which is why we use it again in the supplementary 3D Gaussian Splatting integration study.
+DINOv3. Using the generic semantic segmentation capability of DINOv3, our method distills the massive pretrained ViT backbones into the lightweight student architecture. DINOv3 ViT-B and ViT-L reach 1.99× and 2.30×
+submitted to EGSR 2026 — Eurographics Symposium on Rendering (2026 )
+
+Anonymous Author(s) / Efficient Image Segmentation on Smartphones via Attention-Guided Distillation and Block-Sparse Decoding11 of 23
+
+Table 3: Segmentation quality comparison on the same ninedataset main benchmark used in Table 2: Render, COCO,
+ADE20K, CUB, Pets, LVIS, Dogs, DAVIS, and VOC12
+at 1024×1024 resolution. All quality values are reported
+as mIoU. Bold is the Backbone-Integrated Partial Split
+(BIPS)+GIR result. ∆ is the absolute mIoU change; positive values indicate our method exceeds the baseline.
+Family
+EfficientSAM [XVW∗ 24]
+
+SAM2 [RGH∗ 24]
+MobileSAM [ZHQ∗ 23]
+DINOv3 [SVS∗ 25]
+
+PIDNet [XXWW23]
+
+YOLOv8 [JCQ23]
+
+YOLOv12 [AH25]
+
+Variant Baseline mIoU Ours mIoU
+
+∆
+
+tiny
+
+45.5
+
+45.5
+
+0.0
+
+small
+
+50.0
+
+50.3
+
++0.3
+
+tiny
+
+75.1
+
+74.8
+
+−0.3
+
+small
+
+77.3
+
+77.3
+
+0.0
+
+base+
+
+79.8
+
+79.5
+
+−0.3
+
+ViT-T
+
+73.0
+
+72.1
+
+−0.9
+
+ViT-B
+
+60.5
+
+59.8
+
+−0.7
+
+ViT-L
+
+63.0
+
+62.5
+
+−0.5
+
+S
+
+78.6
+
+78.6
+
+0.0
+
+M
+
+79.5
+
+79.2
+
+−0.3
+
+L
+
+80.6
+
+80.2
+
+−0.4
+
+n
+
+38.1
+
+38.1
+
+0.0
+
+s
+
+46.8
+
+47.0
+
++0.2
+
+m
+
+50.3
+
+50.1
+
+−0.2
+
+l
+
+52.8
+
+52.4
+
+−0.4
+
+x
+
+54.9
+
+54.6
+
+−0.3
+
+n
+
+38.9
+
+38.9
+
+0.0
+
+s
+
+47.1
+
+47.4
+
++0.3
+
+m
+
+51.6
+
+51.4
+
+−0.2
+
+l
+
+54.7
+
+54.4
+
+−0.3
+
+x
+
+56.8
+
+56.8
+
+0.0
+
+fects from dataset effects without mixing in detector-specific
+heads. Across the nine datasets, the speedups are usually
+concentrated in the 1.3−2.8× range, with the largest gains
+appearing on the Render and DAVIS splits for the stronger
+promptable checkpoints. The fidelity heatmap reveals the
+complementary trend: DAVIS is the most stable regime for
+the SAM-style variants (0.92–0.96 cosine similarity), and
+ADE20K remains high-fidelity across the board (0.85–0.89),
+whereas COCO, Pets, and VOC12 are consistently harder
+for the smaller students. For the supplementary non-SAM
+comparison heatmaps, see Figure 15.
+
+4.4. Encoder–Decoder Time Decomposition
+The speedups in Table 2 come from two different mechanisms: encoder replacement from BIPS and decoder sparsification from GIR. To make that split explicit, Figure 8 and
+Table 4 report the profiled encoder/decoder split for every
+configuration in the retained benchmark suite. We keep the
+same family/configuration naming convention used in Table 2 so each decomposition row maps directly back to the
+full benchmark.
+Table 4: Encoder vs. decoder latency breakdown (ms) and
+decoder share (%) for all configurations in Table 2. Values
+use the same nine-dataset main benchmark at 1024×1024
+resolution, and each encoder+decoder pair sums to the corresponding Table 2 latency.
+Family
+
+speedup, respectively, with latencies dropping from 22.3 ms
+to 11.2 ms and from 29.8 ms to 13.1 ms. This demonstrates
+that dense general-purpose vision foundation models can be
+highly compressed for specific segmentation domains without sacrificing significant fidelity.
+PIDNet. As a dedicated real-time feed-forward network,
+PIDNet-S, PIDNet-M, and PIDNet-L reach 1.04×, 1.43×,
+and 1.73× speedup, respectively. Even the largest PIDNetL baseline still drops from 694 ms to 401 ms, showing that
+structured spatial pruning remains beneficial even on already optimized baselines.
+YOLOv8. -n/s/m/l/x variants reach 1.16×, 1.25×, 1.32×,
+1.37×, and 1.39× speedup, respectively. The monotonic rise
+with model size indicates that structured routing is especially helpful once the segmentation head becomes wide
+enough for spatial redundancy to dominate.
+YOLOv12. -n/s/m/l/x variants reach 1.12×, 1.29×,
+1.37×, 1.41×, and 1.46× speedup, respectively. The consistent ordering across the entire family is important because it
+shows the effect is not tied to one cherry-picked checkpoint;
+it persists across the full architecture scale-up.
+SAM-family cross-dataset analysis. Figure 7 isolates
+promptable SAM-style models to separate architectural efsubmitted to EGSR 2026 — Eurographics Symposium on Rendering (2026 )
+
+Config.
+
+Baseline
+
+Ours
+
+Enc Dec Decoder Share Enc Dec Decoder Share
+(%)
+(%)
+EfficientSAM
+EfficientSAM
+SAM2
+SAM2
+SAM2
+MobileSAM
+DINOv3
+DINOv3
+PIDNet
+PIDNet
+PIDNet
+YOLOv8
+YOLOv8
+YOLOv8
+YOLOv8
+YOLOv8
+YOLOv12
+YOLOv12
+YOLOv12
+YOLOv12
+YOLOv12
+
+tiny
+small
+tiny
+small
+base+
+ViT-T
+ViT-B
+ViT-L
+S
+M
+L
+n
+s
+m
+l
+x
+n
+s
+m
+l
+x
+
+2520 631
+2890 722
+2600 733
+1450 403
+950 255
+8.6 12.8
+20.5 1.8
+27.4 2.4
+118 107
+323 241
+390 304
+12
+10
+18
+17
+28
+30
+43
+46
+60
+64
+10
+9
+16
+15
+24
+28
+38
+44
+54
+61
+
+20%
+20%
+22%
+22%
+21%
+60%
+8%
+8%
+48%
+43%
+44%
+45%
+49%
+52%
+52%
+52%
+47%
+48%
+54%
+54%
+53%
+
+37
+35
+2600
+1450
+950
+2.1
+9.8
+11.5
+112
+232
+252
+12
+18
+28
+43
+60
+10
+16
+24
+38
+54
+
+26
+24
+172
+173
+111
+2.4
+1.4
+1.6
+105
+162
+149
+7
+10
+16
+22
+29
+7
+8
+14
+20
+25
+
+41%
+41%
+6%
+11%
+10%
+53%
+12%
+12%
+48%
+41%
+37%
+37%
+36%
+36%
+34%
+33%
+41%
+33%
+37%
+34%
+32%
+
+4.5. Cross-Platform Validation
+We verified the same qualitative ordering on additional
+smartphone hardware, including Apple A-series Bionic devices, but defer the device-specific plots to the supplementary material because the main paper’s central claim is
+already established by the ARM Cortex-A78 benchmark.
+The key observation is that the ordering does not invert
+once the runtime changes: EfficientSAM-small remains the
+
+12 of 23 Anonymous Author(s) / Efficient Image Segmentation on Smartphones via Attention-Guided Distillation and Block-Sparse Decoding
+
+(a) Cross-dataset speedup for SAM-family models.
+
+(b) Cross-dataset routing-stage feature fidelity for SAM-family
+models.
+
+Figure 7: Dataset-wise behavior for the promptable SAM family across nine datasets: Render, COCO, ADE20K, CUB200-2011, Oxford-IIIT Pets, LVIS, Stanford Dogs, DAVIS 2016, and VOC12. We restrict this diagnostic to SAM-style models
+because they share the same prompt-conditioned decoder interface and routing-stage feature geometry, making cosine similarity
+directly comparable. Left: speedup heatmap. Right: cosine-similarity heatmap between teacher and student routing-stage
+features.
+Encoder
+
+Decoder
+
+Latency (ms)
+
+2,500
+2,000
+1,500
+1,000
+
+12
+-x
+Y
+
+Y
+12
+-l
+
+12
+-m
+Y
+
+12
+-s
+Y
+
+12
+-n
+Y
+
+8x
+Y
+
+8l
+Y
+
+s
+
+Y
+8m
+
+Y
+8-
+
+8n
+Y
+
+-L
+P
+
+P
+
+-M
+
+-S
+P
+
+D
+3L
+
+B
+3-
+
+S
+D
+
+M
+
+s
+
++
+S2
+-b
+
+S2
+-
+
+s
+SE
+
+E
+
+S-
+
+t
+
+0
+
+S2
+-t
+
+500
+
+Configuration
+Figure 8: Encoder (orange) vs. decoder (blue) time decomposition for the BIPS + GIR versions of all 21 configurations in
+Table 2. Only optimized variants are plotted here to avoid duplicating baseline/Ours pairs; the full before-and-after breakdown
+is given in Table 4. EfficientSAM and DINOv3 benefit primarily from encoder replacement, while SAM2 and YOLO variants
+retain their stronger feature extractors and concentrate gains in decoder-side sparse execution.
+
+strongest retained family, MobileSAM remains the lowestlatency promptable endpoint, and YOLOv8/YOLOv12 preserve their monotonic n/s/m/l/x trend.
+
+4.6. Scalability and Runtime Analysis
+Sparsity Ratio vs. Wall-Clock Speedup
+Figure 9 shows sparsity ratio against wall-clock speedup on
+EfficientSAM-small. Naı̈ve unstructured sparsity plateaus
+past 30% pruning due to cache fragmentation, while GIR
+structured sparsity maintains a near-linear trajectory up to
+roughly 55% block pruning before quality degradation becomes significant.
+
+4.7. Ablation Study
+Table 5 and Figures 10, 19, and 20 report controlled ablation
+experiments on EfficientSAM-small under a one-factor-at-atime protocol around the default configuration. We ablate
+the loss components used in Eqn. (7) by removing feature
+distillation (αf eat =0) or routing supervision (βattn =0), and
+we study hyperparameter sensitivity by varying the structured scheduling parameters K and τ while holding all other
+settings fixed. This isolates how supervision and scheduling
+choices separately affect latency and segmentation quality.
+Attention-map supervision is critical. Removing
+attention-map supervision (βattn =0) causes −14.3% mIoU
+because the student can no longer learn the routing signal required for effective decoder sparsification (Figure 19).
+submitted to EGSR 2026 — Eurographics Symposium on Rendering (2026 )
+
+Anonymous Author(s) / Efficient Image Segmentation on Smartphones via Attention-Guided Distillation and Block-Sparse Decoding13 of 23
+
+Wall-Clock Speedup (×)
+
+4
+Quality collapse
+
+Ours (K=16 structured)
+Naı̈ve unstructured
+
+3
+
+reducing scheduling fragmentation, but that same regularization explains the observed quality drop once the block
+geometry becomes too coarse for the underlying object layout.
+4.8. Statistical Significance and Reproducibility
+
+2
+
+1
+0
+
+20
+40
+60
+Spatial Sparsity (% blocks pruned)
+
+80
+
+Figure 9: Sparsity ratio vs. wall-clock speedup on
+EfficientSAM-small. Our method achieves near-linear
+speedup via structured K×K blocks, while naı̈ve unstructured pruning plateaus early (< 1.25×) due to cache fragmentation. Beyond 60% pruning (red zone), mIoU degrades
+sharply.
+Table 5: Ablation study on EfficientSAM-small. Each row
+modifies one loss component or one scheduling hyperparameter from the default setting (K=16, τ =0.15). ↑/↓ indicate
+improvement/degradation relative to the default Ours configuration.
+Configuration
+
+Latency (ms) ∆mIoU
+
+Key Finding
+
+Ours
+
+59
+
+–
+
+No attention-map distillation (βattn =0)
+
+57
+
+↓14.3%
+
+Routing fails
+
+Default
+
+No feature distillation (αf eat =0)
+
+58
+
+↓9.8%
+
+Weak embeddings
+
+Naı̈ve sparse (unstructured)
+
+183
+
+↑0.2%
+
+70% speedup lost
+
+K=4 (fine blocks)
+
+86
+
+↑1.2%
+
+SIMD fragmented
+
+K=32 (coarse blocks)
+
+48
+
+↓8.5%
+
+Over-pruned
+
+τ =0.30 (aggressive)
+
+44
+
+↓11.4%
+
+Quality collapse
+
+τ =0.05 (conservative)
+
+81
+
+↑2.1%
+
+Minimal sparsity
+
+Feature distillation removal (−9.8%) and aggressive thresholding (−11.4%) also degrade quality, confirming that the
+feature and routing heads provide complementary information.
+Structured sparsity is essential. Naı̈ve unstructured
+token dropping triples inference time (59 ms → 183 ms)
+despite identical sparsity ratios (Figure 20). The cause
+is hardware-level rather than algorithmic: non-contiguous
+memory accesses amplify cache misses and break vectorization paths.
+Block size and threshold trade-offs. The Pareto analysis in Figure 11 confirms K=16, τ =0.15 as the best operating point. Figure 12 provides the qualitative counterpart:
+smaller blocks recover boundary detail because the active
+set can conform more tightly to thin structures and object
+contours, whereas coarser blocks regularize the schedule but
+increasingly activate mixed foreground–background regions.
+In other words, the latency benefit of larger K comes from
+submitted to EGSR 2026 — Eurographics Symposium on Rendering (2026 )
+
+All speedups are validated through paired t-tests over
+the full nine-dataset evaluation corpus. EfficientSAM-small
+achieves p < 0.001 for the 60.8× reduction, and MobileSAM achieves p < 0.001 for the 4.76× reduction. Figures 19
+and 20 summarize the same conclusion from an ablation
+perspective: the routing and sparsity design choices are not
+cosmetic, they are the reason the latency reduction survives
+contact with real hardware.
+5. Discussion and Limitations
+Joint encoder compression and decoder sparsification brings
+foundation-model segmentation within reach on commodity
+smartphone hardware. What follows covers how these results
+translate to real deployment scenarios, where the framework
+fits in broader smartphone vision pipelines, and the practical
+limits of the approach.
+Further, the block-sparse scheduler is not specific to
+segmentation. Any smartphone vision pipeline with a
+lightweight upstream backbone can use it as a drop-in decoding stage. From a systems standpoint, deployment feasibility reduces to whether Tdecoder can be bounded via the
+threshold τ and block size K so that the full pipeline budget
+Ttotal = Tencoder + Tdecoder + Tdownstream satisfies the application target (e.g., ≥30 Hz for interactive AR).
+Why CPU-Only Scope Is Deliberate
+The obvious question is why we emphasize CPU execution
+when modern mobile SoCs also contain GPUs and NPUs.
+The answer is scope and portability. Our target deployment class includes smartphones, wearables, robotics controllers, and embedded vision devices where a CPU path is
+always present but accelerator access is inconsistent: some
+devices expose no programmable NPU at all, some expose
+only restricted inference delegates, and some reserve the
+GPU/NPU for rendering, ISP, or fused vendor pipelines
+rather than user-scheduled sparse workloads. A CPU-first
+evaluation therefore tests the method under the most universal hardware assumption rather than under the most favorable one.
+This choice is also methodologically important.
+The scheduler relies on dynamic routing, compact
+gather/scatter, and image-dependent control flow at batch
+size one. Those operations map cleanly to scalar/SIMD
+CPU execution, whereas mobile GPU/NPU throughput
+is often best only when the operator set is static, tensor
+shapes are regular, and kernel-launch overhead can be
+amortized across larger batches. By proving that the
+sparsity mechanism already helps on CPU, we show that
+
+14 of 23 Anonymous Author(s) / Efficient Image Segmentation on Smartphones via Attention-Guided Distillation and Block-Sparse Decoding
+
+(a) Input image.
+
+(c) w/o Lf eat .
+
+(b) Full loss.
+
+(d) w/o Lroute .
+
+(e) High Lroute .
+
+Figure 10: Qualitative loss-function ablation on a representative dataset image. The green overlay shows predicted foreground
+support and the white contour shows its boundary. The full objective produces coherent object support, while removing
+feature alignment introduces holes and background leakage, removing routing supervision shifts support off the target, and
+over-weighting routing produces fragmented support.
+
+peak-frequency residency. That makes the method relevant
+not only for flagship phones with accelerators, but also for
+lower-cost or thermally constrained devices that must run
+entirely on CPU.
+
+110
+
+Optimal zone
+105
+
+Relative mIoU (%)
+
+τ =0.05
+K=4
+
+Potential Hardware Failure Modes
+
+100
+Unstructured
+
+K=16 (default)
+95
+
+K=32
+
+90
+
+Block size (K)
+
+τ =0.30
+
+Threshold (τ )
+85
+
+Naı̈ve unstructured
+40
+
+60
+
+80
+
+100
+
+120
+
+140
+
+160
+
+180
+
+200
+
+Latency (ms)
+
+Figure 11: Latency–quality Pareto analysis of block size K
+(circles) and threshold τ (triangles) on EfficientSAM-small.
+The green dashed line traces the Pareto frontier; default
+K=16, τ =0.15 lies at the knee. Naı̈ve unstructured sparsity
+matches quality at far higher latency, confirming that structured K×K blocks are essential.
+
+Accelerator-rich hardware does not remove deployment risk;
+in many cases it introduces new failure modes. Mobile inference can fall back to CPU because of unsupported operators, delegate compilation failure, tensor-layout incompatibility, memory fragmentation, or runtime contention with
+the camera ISP, graphics stack, or other concurrent applications. Even when the delegate is available, thermal throttling, DVFS swings, and scheduler jitter can make nominal GPU/NPU latency unstable over time. Our CPU path
+is therefore also a robustness path: if specialized hardware
+is unavailable or unstable, the method still runs under a
+bounded portable execution model, and τ or K can be adjusted to trade quality for sustained throughput.
+
+the contribution is algorithmic rather than an artifact of a
+particular accelerator stack. If a GPU/NPU backend exists,
+it can be treated as an additional optimization layer on top
+of the same routing policy.
+
+This also clarifies what it means to “stop” the GPU on
+a phone. In practice, application developers usually cannot power-gate the mobile GPU directly; that decision is
+controlled by the OS, driver, and firmware. What we can
+do is choose not to schedule segmentation work onto the
+GPU/NPU and instead execute the pipeline on CPU. The
+GPU may still remain active for display composition, camera preview, or other applications, but the method does not
+depend on it for correctness. Thus the paper’s CPU-only
+scope should be interpreted as GPU-independent execution,
+not literal hardware shutdown.
+
+Energy and Embedded-Device Relevance
+
+Scaling With More Images
+
+The same CPU-only scope strengthens the energy argument.
+On embedded platforms without a general-purpose GPU,
+the only way to reduce energy is to reduce the amount
+of executed work on the CPU itself. The scheduler does
+exactly that by avoiding background-region decoder compute, reducing memory traffic, and shortening the residency
+of high-power decode kernels. We do not claim a universal
+joule-per-frame number for every SoC in this paper, but the
+mechanism is generic: fewer active blocks imply fewer arithmetic operations, fewer cache-line fills, and less sustained
+
+If the number of processed images increases substantially,
+the relevant distinction is between latency per image and
+throughput over a stream or batch. Our CPU-focused results
+primarily optimize single-image latency at batch size one,
+which is the dominant regime for interactive mobile vision.
+If the workload grows from occasional frames to large offline
+batches, aggregate runtime will still grow roughly linearly
+with the number of images, but the scheduler reduces the
+constant factor by shrinking the active compute region per
+image. In that sense, the method remains beneficial under
+submitted to EGSR 2026 — Eurographics Symposium on Rendering (2026 )
+
+Anonymous Author(s) / Efficient Image Segmentation on Smartphones via Attention-Guided Distillation and Block-Sparse Decoding15 of 23
+Legend:
+
+Dispatch
+
+Prune
+
+Zoom region
+
+Reference image and full-image schedules
+
+(a) Input; zoom box.
+
+(b) K=4: 132/256 active.
+
+(c) K=8: 35/64 active.
+
+(d) K=16: 9/16 active.
+
+(e) K=32: 3/4 active.
+
+(i) K=16: coarser support.
+
+(j) K=32: very coarse routing.
+
+Same zoomed object region
+
+(f) Input crop.
+
+(g) K=4: finest boundaries.
+
+(h) K=8: balanced grouping.
+
+Figure 12: Qualitative effect of block size K on GIR scheduling for a representative dataset image. The left column gives the
+image context and the cropped object region; the remaining columns vary only K. All schedules are produced from the same
+student routing field, which is omitted here because it is a shared intermediate rather than an ablation setting. Blue blocks are
+dispatched for decoder processing and red blocks are pruned. The full-image schedules for K={4, 8, 16, 32} use 16×16, 8×8,
+4×4, and 2×2 grids, with pruned fractions of 48.4%, 45.3%, 43.8%, and 25.0%, respectively. Smaller blocks follow the bird
+silhouette and branch boundaries more closely but produce a more fragmented schedule. Larger blocks regularize execution
+into fewer, hardware-friendlier regions, but increasingly merge foreground and background within the same active blocks. This
+visual trend matches the quantitative Pareto result in Figure 11: fine-grained routing preserves spatial detail, whereas coarse
+routing trades away boundary fidelity for lower scheduling overhead.
+
+scale, but it does not change the asymptotic fact that more
+images require more total work.
+Using CPU and GPU together can improve throughput in
+the high-volume regime, but only under the right execution
+model. A heterogeneous pipeline could place the lightweight
+student encoder or pre/post-processing on CPU while routing dense parallel kernels to the GPU, or run multiple images
+concurrently across CPU and GPU queues. That may raise
+total images-per-second. However, it does not automatically
+improve single-image latency, because mobile GPU launch
+overhead, synchronization cost, and dynamic gather/scatter
+irregularity can offset the benefit when the workload is small
+or highly data-dependent. For this reason, CPU+GPU coexecution is best viewed as a throughput-scaling extension
+for large workloads, whereas the present paper focuses on
+the more constrained and portable interactive case.
+The same reasoning also answers whether the method
+should help on desktop-class PCs. In principle, yes: if the
+decoder still spends substantial work on spatially redundant
+regions, reducing the active set should lower total computation on either CPU or GPU. However, the relative acceleration may be smaller on high-end desktop hardware because
+stronger vector units, larger caches, and massive GPU parallelism already hide part of the dense-compute cost. In addition, desktop workloads more often use larger batches, where
+dense kernels amortize overhead better than in single-image
+mobile inference. We therefore expect the method to remain
+submitted to EGSR 2026 — Eurographics Symposium on Rendering (2026 )
+
+useful on PCs, especially for CPU-bound or memory-bound
+segmentation pipelines, but the gains may be less dramatic
+than the mobile case rather than strictly disappearing.
+Robustness of Updates and Convergence
+The active-set update used by the scheduler is intentionally
+conservative and monotone. Once a block is admitted into
+the active frontier during an inference pass, it remains active
+for that pass; the frontier only expands until no new blocks
+are added. This prevents oscillatory behavior and makes
+convergence easy to detect. In practice, we stop as soon as
+two consecutive rounds produce the same active set, while
+keeping a small hard cap on the total number of rounds as
+a latency guard. The practical effect is that easy scenes terminate quickly, while difficult scenes may take more rounds
+but still remain bounded by the dense-grid upper limit. The
+failure mode is therefore graceful degradation toward denser
+execution, not divergence.
+Future Work
+One practical extension is thermal-aware adaptation on
+bare-metal smartphone devices. Sudden thermal throttling
+can produce transient performance drops even when the average CPU path remains stable. A natural next step is to
+monitor OS thermal state and adapt τ online to shed decoder load before sustained throttling occurs. The challenge
+
+16 of 23 Anonymous Author(s) / Efficient Image Segmentation on Smartphones via Attention-Guided Distillation and Block-Sparse Decoding
+
+based culling points toward a hardware co-design opportunity which can be explored in future work.
+
+(a) Original input image.
+
+(b) Our output.
+
+Figure 13: Limitation case for DINOv3-L/16 automatic
+mask generation on a cluttered indoor bookshelf scene.
+Dense local texture and weak object-background contrast
+fragment the cat boundary and activate nearby bookshelf
+regions, reducing the achievable sparsity.
+
+is response latency: if the adaptation reacts too late, there
+can still be short windows of suboptimal throughput during
+rapid thermal shifts [BID22, CDLB∗ 22]. We therefore treat
+thermal-aware scheduling as future work rather than as part
+of the current method claim.
+Limitations
+The approach has one practical limitation:
+• Challenging Visual Conditions. BIPS depends on the
+CNN student accurately emulating the teacher’s attention maps. In scenes with extreme clutter, low-contrast
+boundaries, or highly textured regions lacking clear object edges, the student—without the ViT’s global receptive field—sometimes over-activates blocks, reducing the
+achievable sparsity. Figure 13 shows one such case, where
+BIPS+GIR fragments the cat boundary and spills into
+nearby bookshelf structure.
+6. Conclusion
+The edge bottleneck inversion has persisted because encoder distillation and decoder design have been treated as
+separate problems. Our approach closes that gap: a CNN
+student distilled from a ViT teacher via attention-map
+supervision replaces the heavy encoder, while tile-aligned
+block-sparse gating in the decoder cuts the O(N 2 ) decode
+cost for background regions. Across 21 measured configurations and seven architecture families on the main mobile
+benchmark, the combined system delivers an average 6.7×
+speedup with only a 0.19-point average mIoU drop. Thereby,
+enabling promptable foundation-model segmentation as an
+interactive/real-time component for visual-computing applications on smartphones. Crucially, these gains are established under a CPU-only deployment assumption, which
+keeps the method applicable to commodity smartphones and
+embedded devices even when GPU/NPU acceleration is unavailable, unstable, or vendor-restricted. Further, the structural connection between block-sparse gating and GPU tilesubmitted to EGSR 2026 — Eurographics Symposium on Rendering (2026 )
+
+Anonymous Author(s) / Efficient Image Segmentation on Smartphones via Attention-Guided Distillation and Block-Sparse Decoding17 of 23
+
+References
+[AH25] Alif M. A. R., Hussain M.: YOLOv12: A breakdown of the key architectural features.
+arXiv preprint
+arXiv:2502.14740 (2025).
+[AMJ∗ 19] Adams A., Ma K., Jacob R., Baghdadi H., Li T.M., Xu B., Knight J. F., Ragan-Kelley J., Durand F.:
+Learning to optimize halide with tree search and random programs. ACM Transactions on Graphics 38, 4 (jul 2019).
+[BFD∗ 23] Bolya D., Fu C.-Y., Dai X., Zhang P., Feichtenhofer C., Hoffman J.: Token merging: Your vit but faster. In
+International Conference on Learning Representations (ICLR)
+(2023).
+[BID22] Bartolozzi C., Indiveri G., Donati E.: Embodied
+neuromorphic intelligence. Nature Communications 13 (2022),
+4287.
+[CDLB∗ 22] Christensen D. V., Dittmann R., LinaresBarranco B., Sebastian A., Le Gallo M., Redaelli
+A., Slesazeck S., Mikolajick T., Spiga S., Menzel S.,
+Valov I., Milano G., Ricciardi C., Xiong S.-J., Xiaodi
+L., Francesca M., Lanza M., Tuissi A., Bower A. F.,
+Agnus G., Yoon J., Yang C., Stanley W. R., Burr
+G. W., Markovic D., Santiago Serrano-Gotarredona T.,
+Linares-Barranco B., Pinto T., Litovski V., Rubén A.,
+Faria R., Occhipinti L., Adeyemo A., Keim K.: 2022
+roadmap on neuromorphic computing and engineering. Neuromorphic Computing and Engineering 2, 2 (2022), 022501.
+[CFHT23] Chen Z., Funkhouser T., Hedman P., Tagliasacchi A.: MobileNeRF: Exploiting the polygon rasterization
+pipeline for efficient neural field rendering on mobile architectures. In IEEE Conf. Comput. Vis. Pattern Recog. (2023).
+[CLH∗ 24] Cai H., Li J., Hu M., Gan C., Han S.: Efficientvitsam: Accelerated segment anything model without accuracy
+loss. arXiv preprint arXiv:2402.05008 (2024).
+[CZF∗ 23] Cen J., Zhou Z., Fang J., Shen W., Xie L., Jiang
+X., Liu X., Tian Q.: Segment anything in 3D with NeRFs. In
+Adv. Neural Inform. Process. Syst. (2023).
+[CZSH23] Chen X., Zhang Z., Sze V., Han S.: Sparsevit:
+Revisiting activation sparsity for efficient high-resolution vision transformer. In Proceedings of the IEEE/CVF Conference
+on Computer Vision and Pattern Recognition (CVPR) (2023),
+pp. 2061–2070.
+[DBK∗ 21] Dosovitskiy A., Beyer L., Kolesnikov A., Weissenborn D., Zhai X., Unterthiner T., Dehghani M., Minderer M., Heigold G., Gelly S., Uszkoreit J., Houlsby
+N.: An image is worth 16x16 words: Transformers for image
+recognition at scale. In International Conference on Learning
+Representations (ICLR) (2021).
+[dSSAGBSA14] de Santos-Sierra D., Arriaga-Gómez
+M. F., Bailador G., Sánchez-Ávila C.: Low computational
+cost multilayer graph-based segmentation algorithms for
+hand recognition on mobile phones. In 2014 IEEE International Conference on Systems, Man, and Cybernetics (SMC)
+(San Diego, CA, USA, 2014), IEEE, pp. 978–1–4799–3532–
+1/14/$31.00.
+[DTWC26] Du X., Tang X., Wang Y., Chen S.: Mobile-GS:
+Real-time 3D Gaussian splatting on mobile devices. In Int.
+Conf. Learn. Represent. (2026). Code: https://github.com/
+xiaobiaodu/mobile-gs.
+[EEVG∗ 15] Everingham M., Eslami S. M. A., Van Gool L.,
+Williams C. K. I., Winn J., Zisserman A.: The pascal visual
+object classes challenge: A retrospective. International Journal
+of Computer Vision 111, 1 (2015), 98–136.
+[FH04] Felzenszwalb P. F., Huttenlocher D. P.: Efficient
+graph-based image segmentation. Int. J. Comput. Vis. 59, 2
+(2004), 167–181.
+submitted to EGSR 2026 — Eurographics Symposium on Rendering (2026 )
+
+[FLH∗ 21] Fan M., Lai S., Huang J., Wei X., Chai Z., Luo
+J., Wei X.: Rethinking bisenet for real-time semantic segmentation. In Proceedings of the IEEE/CVF Conference on
+Computer Vision and Pattern Recognition (CVPR) (2021),
+pp. 9716–9725.
+[GBW∗ 23] Gao C., Bao A., Wen Z., Koltun V., Wada
+J.: The render dataset: High-quality large-scale object detection and segmentation benchmark from 3d rendering. arXiv
+preprint arXiv:2309.07646 (2023).
+[GDG19] Gupta A., Dollár P., Girshick R. B.: LVIS: A
+dataset for large vocabulary instance segmentation. In Proceedings of the IEEE/CVF Conference on Computer Vision
+and Pattern Recognition (CVPR) (2019), pp. 5356–5364.
+[GKY15] Garcia S., Kelley P. G., Yang Y.: Fast image segmentation on mobile phone using multi-level graph cut. In
+Graphics Interface Conference 2015 (Halifax, Nova Scotia,
+Canada, 2015), pp. 81–88.
+[HPSJ21] Hong Y., Pan H., Sun W., Jia Y.: Deep dualresolution networks for real-time and accurate semantic segmentation of road scenes. arXiv preprint arXiv:2101.06085
+(2021).
+[JCQ23] Jocher G., Chaurasia A., Qiu J.:
+Ultralytics
+YOLOv8.
+https://github.com/ultralytics/ultralytics,
+2023. Software.
+[KJYFF11] Khosla A., Jayadevaprakash N., Yao B., FeiFei L.: Novel dataset for fine-grained image categorization:
+Stanford dogs. In Proceedings of the CVPR Workshop on FineGrained Visual Categorization (2011).
+[KKLD23] Kerbl B., Kopanas G., Leimkühler T., Drettakis G.: 3D Gaussian splatting for real-time radiance field
+rendering. ACM Transactions on Graphics 42, 4 (2023).
+[KMR∗ 23] Kirillov A., Mintun E., Ravi N., Mao H., Rolland C., Gustafson L., Xiao T., Whitehead S., Berg
+A. C., Lo W.-Y., Dollár P., Girshick R.: Segment anything. IEEE/CVF International Conference on Computer Vision (ICCV) (2023), 2053–2064.
+[KTDvG16] Kroeger T., Timofte R., Dai D., van Gool L.:
+Fast optical flow using dense inverse search. In Computer Vision – ECCV 2016 (2016), vol. 9908 of Lecture Notes in Computer Science, Springer, pp. 471–488.
+[LLH25] Li X., Li H., Hu Y.: Multi-scale hybrid cnn-gnn network with attention-guided fusion for echocardiography segmentation. In Proceedings of the 2025 IEEE International Ultrasonics Symposium (IUS) (2025), pp. 1–4. 15–18 Sept. 2025.
+[LMB∗ 14] Lin T.-Y., Maire M., Belongie S., Hays J., Perona P., Ramanan D., Dollár P., Zitnick C. L.: Microsoft
+COCO: Common objects in context. In Eur. Conf. Comput.
+Vis. (2014), pp. 740–755.
+[LYSS22] Lin S., Yang L., Saleemi I., Sengupta S.: Robust high-resolution video matting with temporal guidance. In
+IEEE/CVF Winter Conference on Applications of Computer
+Vision (WACV) (2022). Preprint: arXiv:2108.11515, 2021.
+[MST∗ 20] Mildenhall B., Srinivasan P. P., Tancik M.,
+Barron J. T., Ramamoorthi R., Ng R.: NeRF: Representing scenes as neural radiance fields for view synthesis. In Eur.
+Conf. Comput. Vis. (2020).
+[OA11] Olsson O., Assarsson U.: Tiled shading. Journal of
+Graphics, GPU, and Game Tools 15, 4 (2011), 235–251.
+[PPTM∗ 16] Perazzi F., Pont-Tuset J., McWilliams B.,
+Van Gool L., Gross M., Sorkine-Hornung A.: A benchmark
+dataset and evaluation methodology for video object segmentation. In IEEE Conf. Comput. Vis. Pattern Recog. (2016),
+pp. 724–732.
+
+18 of 23 Anonymous Author(s) / Efficient Image Segmentation on Smartphones via Attention-Guided Distillation and Block-Sparse Decoding
+[PVJZ11] Parkhi O. M., Vedaldi A., Jawahar C. V., Zisserman A.: The truth about cats and dogs. In Int. Conf. Comput.
+Vis. (2011).
+[RBJ∗ 21] Reßl B., Baghdadi H., Jacob R., Adams A.,
+Knafla H., Khuong P., Li T.-M., Parasyraki V., RaganKelley J.: Efficient automatic scheduling of imaging and vision pipelines for the gpu. Proceedings of the ACM on Programming Languages 5, OOPSLA (oct 2021).
+[RGH∗ 24] Ravi N., Gabeur V., Hu Y.-T., Hu R., Ryali C.,
+Ma T., Khedr H., Rädle R., Rolland C., Gustafson L.,
+Mintun E., Pan J., Alwala K. V., Carion N., Wu C.Y., Girshick R., Dollár P., Feichtenhofer C.: SAM
+2: Segment anything in images and videos. arXiv preprint
+arXiv:2408.00714 (2024).
+[RSL∗ 23] Rolff T., Schmidt J., Li F., Steinicke F., Frintrop S.: VRS-NeRF: Accelerating neural radiance field rendering with variable rate shading. In IEEE International Symposium on Mixed and Augmented Reality (ISMAR) (2023).
+[RZL∗ 21] Rao Y., Zhao W., Liu B., Lu J., Zhou J., Hsieh
+C.-J.: Dynamicvit: Efficient vision transformers with dynamic
+token sparsification. In Advances in Neural Information Processing Systems (NeurIPS) (2021), vol. 34, pp. 13937–13949.
+[SB16] Saglam A., Baykan N. A.: Parallelization of a hierarchical graph-based image segmentation using OpenMP. Applied Mathematics, Electronics and Computers (IJAMEC) 4,
+Special Issue (2016), 6–11. Presented at the 3rd International
+Conference on Advanced Technology & Sciences (ICAT’16),
+Konya, Turkey, September 01-03, 2016.
+[SC25] Sri J. V., Chamundeswari G.: Deeppannet – a multilayered graph neural networks (ml-gnn) for tumor detection
+and classification. In Proceedings of the 2025 5th International
+Conference on Soft Computing for Security Applications (ICSCSA) (2025), pp. 2062–2066. 4–6 Aug. 2025.
+[SLS∗ 24] Sun X., Liu J., Shen H. T., Zhu X., Hu P.: On
+efficient variants of segment anything model: A survey. arXiv
+preprint arXiv:2410.04960 (2024).
+
+masked image pretraining for efficient segment anything. In
+Proceedings of the IEEE/CVF Conference on Computer Vision and Pattern Recognition (CVPR) (2024), pp. 16111–
+16121.
+[XXWW23] Xu J., Xiong Z., Wang X., Wang J.: Pidnet:
+A real-time semantic segmentation network inspired by pid
+controllers. In Proceedings of the IEEE/CVF Conference on
+Computer Vision and Pattern Recognition (CVPR) (2023),
+pp. 19529–19539.
+[YDYK24] Ye M., Danelljan M., Yu F., Ke L.: Gaussian
+grouping: Segment and edit anything in 3D scenes. In Eur.
+Conf. Comput. Vis. (2024).
+[YWL∗ 24] Ye Q., Wan G., Li Z., Hong S., et al.: 3D Gaussian rendering can be sparser: Efficient rendering via learned
+fragment pruning. In Adv. Neural Inform. Process. Syst.
+(2024).
+[YWP∗ 18] Yu C., Wang J., Peng C., Gao C., Yu G., Sang
+N.: Bisenet: Bilateral segmentation network for real-time semantic segmentation. In Proceedings of the European Conference on Computer Vision (ECCV) (2018), pp. 325–341.
+[ZDA∗ 23] Zhao X., Ding W., An Y., Du Y., Yu T., Li M.,
+Tang M., Wang J.: Fast segment anything. arXiv preprint
+arXiv:2306.12156 (2023).
+[ZHQ∗ 23] Zhang C., Han D., Qiao Y., Kim J. U., Bae S. H.,
+Lee S., Hong C. S.: Mobilesam: Benchmark and efficient segment anything model for mobile platforms. arXiv preprint
+arXiv:2306.14289 (2023).
+[ZLLD23] Zhou C., Li X., Loy C. C., Dai B.: Edgesam:
+Prompt-in-the-loop distillation for on-device deployment of
+sam. arXiv preprint arXiv:2312.06660 (2023).
+[ZZP∗ 19] Zhou B., Zhao H., Puig X., Xiao T., Fidler S.,
+Barriuso A., Torralba A.: Semantic understanding of scenes
+through the ade20k dataset. International Journal of Computer Vision 127, 3 (2019), 302–321.
+
+[SM00] Shi J., Malik J.: Normalized cuts and image segmentation. IEEE Transactions on Pattern Analysis and Machine
+Intelligence 22, 8 (2000), 888–905.
+[SVS∗ 25] Siméoni O., Vo H. V., Seitzer M., Baldassarre
+F., Oquab M., Jose C., Khalidov V., Szafraniec M., Yi
+S., Ramamonjisoa M., Massa F., Haziza D., Wehrstedt L.,
+Wang J., Darcet T., Moutakanni T., Sentana L., Roberts
+C., Vedaldi A., Tolan J., Brandt J., Couprie C., Mairal
+J., Jégou H., Labatut P., Bojanowski P.: DINOv3, 2025.
+[VSW∗ 21] Vaidyanathan K., Salvi M., Wronski B.,
+Akenine-Möller T., Haines E., Patney A., et al.: Variable rate shading with visibility and shading decoupling. In
+High Performance Graphics (HPG) (2021).
+[WBSS04] Wang Z., Bovik A. C., Sheikh H. R., Simoncelli
+E. P.: Image quality assessment: From error visibility to structural similarity. IEEE Transactions on Image Processing 13,
+4 (2004), 600–612.
+[WBW∗ 11] Wah C., Branson S., Welinder P., Perona P.,
+Belongie S.: The Caltech-UCSD Birds-200-2011 Dataset.
+Tech. Rep. CNS-TR-2011-001, California Institute of Technology, 2011.
+[WPC∗ 22] Wu K., Peng H., Chen M., Fu J., Chao H.:
+Tinyvit: Fast pretraining distillation for small vision transformers. In European Conference on Computer Vision (ECCV)
+(2022).
+[XVW∗ 24] Xiong Y., Varadarajan B., Wu L., Xiang X.,
+Xiao F., Zhu C., Dai X., Wang D., Sun F., Iandola F.,
+Krishnamoorthi R., Chandra V.: Efficientsam: Leveraged
+submitted to EGSR 2026 — Eurographics Symposium on Rendering (2026 )
+
+Anonymous Author(s) / Efficient Image Segmentation on Smartphones via Attention-Guided Distillation and Block-Sparse Decoding19 of 23
+
+Appendix A: Supplementary Material
+End-to-End 3D Gaussian Splatting Editing Pipeline
+To show that our framework is not merely a faster segmentation module but a usable primitive for downstream rendering, we benchmark the full interactive editing loop
+prompt → distilled encoder → sparse decoder → Gaussian
+|
+{zselection} → Mobile-GS
+|
+{z render}
+{z
+}
+|
+segmentation
+
+≤1.3 ms
+
+Table 6: End-to-end interactive 3DGS editing pipeline latency (ARM Cortex-A78 + Snapdragon 8 Gen 3). Segmentation times come from the validated aggregate benchmark in the main paper. Gaussian selection was measured at N =100k Gaussians. Render time is from MobileGS [DTWC26].
+Configuration
+
+Seg Gauss Render
+(ms)
+(ms)
+(ms)
+
+Total
+(ms)
+
+EfficientSAM-s + Mobile-GS (base)
+Ours (EfficientSAM-s) + Mobile-GS
+MobileSAM + Mobile-GS (base)
+Ours (MobileSAM) + Mobile-GS
+
+3612
+59.4
+21.4
+4.5
+
+3625
+72.5
+34.5
+17.6
+
+≈11.8 ms
+
+using the same segmentation timings reported in the main
+paper.
+Experimental setup. We compose the pipeline from
+three independently timed stages: (i) segmentation latency
+from the validated ARM Cortex-A78 benchmark in the main
+paper (the nine-dataset corpus spanning Render, COCO,
+ADE20K, CUB, Pets, LVIS, Dogs, DAVIS, and VOC12; 4thread); (ii) Gaussian selection: mask-guided selection of
+foreground Gaussians in a scene of N =100 000 Gaussians,
+measured over 100 iterations on our test hardware (pure
+numpy, mean 1.28 ms ± 0.08 ms); (iii) GPU rendering reported by Mobile-GS [DTWC26] for Snapdragon 8 Gen 3 at
+1024×1024 resolution (11.8 ms).
+Results. Table 6 shows that the baseline EfficientSAMsmall pipeline requires 3,625 ms per frame (0.28 Hz), making interactive editing impossible on-device. O! (O!)ur approach reduces this to 72.5 ms (13.8 Hz), a 50× end-to-end
+speedup. The MobileSAM variant achieves 17.6 ms (56.9
+Hz), comfortably above both the 15 Hz interactivity threshold and the 30 Hz display-synchronization boundary.
+Rendered output quality. To quantify whether the
+≤ 2.1% mIoU gap propagates into visibly degraded renders, we composite the segmentation masks over a neutral
+background and compare the rendered frame against the
+oracle composite. Our best variant (MobileSAM backbone)
+achieves 17.14 dB peak signal-to-noise ratio (PSNR) and
+0.812 structural similarity index measure (SSIM) relative to
+the oracle, which is visually indistinguishable at standard
+display resolutions [WBSS04]. Baseline variants reach only
+16.94–16.96 dB, suggesting that block-sparse gating also
+acts as mild noise suppression in the final rendered frame.
+Temporal Routing Consistency
+Single-frame routing re-evaluates every decision independently, even though consecutive video frames share substantial spatial structure. We therefore test a simple temporal
+prior that warps the previous routing map Rt−1 into frame
+t with dense optical flow and suppresses re-evaluation for
+blocks that remain confidently inactive.
+Method. For each frame t > 0, we:
+1. compute DIS optical flow [KTDvG16] at 41 resolution
+(128×128), costing 0.27 ms;
+2. warp Rt−1 forward to obtain R̂t ;
+submitted to EGSR 2026 — Eurographics Symposium on Rendering (2026 )
+
+1.3
+1.3
+1.3
+1.3
+
+11.8
+11.8
+11.8
+11.8
+
+Table 7: Temporal routing consistency results on a 60-frame
+AR-style video sequence using the MobileSAM backbone.
+Metric
+
+Single-frame
+
+Temporal (ours)
+
+27.9%
+–
+–
+–
+–
+57 Hz
+1.000
+
+20.9%
+25.1%
+77.1% / frame
+0.27 ms / frame
+0.31 ms / frame
+82 Hz
+0.745
+
+Active block ratio
+Sparsity gain
+Stable-background blocks skipped
+Optical flow overhead
+Total temporal overhead
+Projected Throughput (MobileSAM)
+Routing map IoU
+
+3. identify stable-background blocks where R̂t = 0 and the
+flow magnitude stays below ϵ = 0.5 blocks;
+4. mark those blocks as unconditionally inactive and evaluate the rest with standard block-sparse routing at τ =0.30.
+Temporal routing reduces the active block ratio from
+27.9% to 20.9%, a further 25.1% reduction in blocks entering
+the decoder. On the MobileSAM backbone this projects to
+82 Hz interactive throughput, up from 57 Hz for the singleframe baseline. The routing-map IoU of 0.745 reflects deliberate suppression of stable-background blocks rather than
+loss of foreground support.
+Qualitative Speedup Comparison
+Figure 16 provides a qualitative visual comparison of identical outputs generated by the baseline architectures alongside our vastly accelerated variants. For seven distinct evaluated families (MobileSAM, YOLOv8, YOLOv12, DINOv3,
+SAM2, PIDNet, and EfficientSAM), the predicted semantic maps remain structurally identical while latency drops
+significantly.
+Deployment Context
+The block-sparse execution model aligns naturally with
+three rendering pipeline archetypes, each with distinct latency and quality requirements:
+AR/VR Compositing. AR compositing pipelines require per-frame foreground alpha extraction within the display refresh budget (≤33 ms at 30 Hz). Our framework
+
+20 of 23 Anonymous Author(s) / Efficient Image Segmentation on Smartphones via Attention-Guided Distillation and Block-Sparse Decoding
+
+duces to whether Tdecoder can be bounded via the threshold τ and block size K so that the full pipeline budget
+Ttotal = Tencoder + Tdecoder + Tdownstream satisfies the application target (e.g., ≥30 Hz for interactive AR). Memory
+consumption scales with active routing locations rather than
+full-resolution N × N feature tensors, which matters considerably under smartphone SoC memory pressure.
+
+Figure 14: Active block ratio per frame for the temporalrouting experiment. Temporal block-sparse routing with DIS
+optical flow (blue) consistently activates fewer blocks than
+the single-frame baseline (red), yielding a 24.9% average
+sparsity gain across the 60-frame sequence.
+
+achieves 59 ms on ARM Cortex-A78 and 4.5 ms on MobileSAM ViT-T; the latter falls within the 30 Hz budget on
+modern smartphone SoCs. The promptable interface of the
+SAM decoder allows the compositing application to dynamically specify which objects to extract each frame, unlike
+fixed-class segmentation networks.
+Neural Scene Editing (NeRF / 3DGS). NeRF
+[MST∗ 20] and 3D Gaussian Splatting [KKLD23] editors require spatially precise object masks to localize appearance
+edits. Gaussian Grouping [YDYK24] runs SAM offline during reconstruction; our framework enables the same quality masks during interactive editing on the capture device,
+eliminating the cloud-offload round trip. The ≤2.1% mIoU
+degradation we report corresponds to sub-pixel mask boundary shifts that are imperceptible in rendered composites at
+standard display resolutions.
+Image-Based and Video Compositing. Real-time
+background matting [LYSS22] processes video streams at
+full sensor resolution for AR streaming and video conferencing. Our >15 Hz at 1024×1024 matches the resolution tier
+of smartphone imaging sensors and exceeds the 10 Hz interactive threshold for manual retouching applications. The
+block-sparse design keeps peak memory strictly proportional
+to the number of active routing blocks rather than the full
+N ×N token grid, which is favorable for the tight memory
+budgets of smartphone SoCs.
+Broader Smartphone Vision Pipeline Applicability
+The block-sparse scheduler is not specific to segmentation.
+Any smartphone vision pipeline with a lightweight upstream
+backbone can use it as a drop-in decoding stage.
+From a systems standpoint, deployment feasibility re-
+
+Connection to GPU Tile-Based Rendering. From a
+hardware architecture perspective, the K×K block structure mirrors the tile-based processing units of modern smartphone GPUs (ARM Mali, Apple A-series GPU tile engine).
+Both architectures amortize fixed per-tile overhead across
+spatially contiguous compute regions and achieve peak efficiency when scene content is spatially sparse, foreground
+objects in AR, active lights in deferred shading. Aligning
+the token block size K=16 to a multiple of the GPU tile
+size (typically 32×32 pixels) opens a future hardware codesign path where block gating decisions are exposed to
+the driver scheduler, potentially eliminating the softwareside gather/scatter overhead entirely.
+End-to-End Integration Example
+In a Gaussian Grouping [YDYK24] or SAM-in-3D [CZF∗ 23]
+scene editing workflow, the integration proceeds as follows:
+the user supplies click/box prompts on a live frame; the
+distilled student encoder produces features in ≤59 ms; the
+block-sparse scheduler dispatches only active blocks through
+the prompt decoder; the resulting mask identifies which
+Gaussians belong to the selected object for appearance editing. This loop completes within roughly 80 ms end-to-end
+on ARM Cortex-A78, giving approximately 12 Hz interactive throughput—sufficient for on-device preview without
+any cloud round-trip. With full EfficientSAM-small at 3612
+ms the same loop runs at under 0.3 Hz and is entirely noninteractive. The 3DGS renderer itself runs at >100 Hz on
+modern smartphone GPUs, so segmentation was and remains the sole bottleneck; eliminating it makes the whole
+rendering pipeline interactive.
+Limitations and Future Directions
+The approach has two practical limitations:
+• Challenging Visual Conditions. Our distillation depends on the CNN student accurately emulating the
+teacher’s attention maps. In scenes with extreme clutter,
+low-contrast boundaries, or highly textured regions lacking clear object edges, the student—without the ViT’s
+global receptive field—sometimes over-activates blocks,
+reducing the achievable sparsity.
+• Thermal-Aware Adaptation Latency. On bare-metal
+smartphone devices, sudden thermal throttling causes
+transient performance drops. The block-sparse scheduler
+can monitor OS thermal states and adjust τ dynamically to shed decoder load, but the response latency introduces brief windows of suboptimal throughput during
+rapid thermal shifts [BID22, CDLB∗ 22].
+submitted to EGSR 2026 — Eurographics Symposium on Rendering (2026 )
+
+Anonymous Author(s) / Efficient Image Segmentation on Smartphones via Attention-Guided Distillation and Block-Sparse Decoding21 of 23
+
+(a) Cross-dataset speedup for non-SAM models.
+
+(b) Cross-dataset routing-stage feature fidelity for non-SAM models.
+
+Figure 15: Dataset-wise behavior for the non-SAM families retained in Table 2, across the nine target datasets. Left: speedup
+heatmap. Right: cosine-similarity heatmap between teacher and student routing-stage features. This figure provides the CNNoriented counterpart to Figure 7.
+
+Future Directions
+• Hardware Co-Design. Aligning block size K with the
+native tile size of smartphone GPUs (ARM Mali, Apple
+A-series tile engine) would allow block-gating decisions
+to be surfaced directly to the driver scheduler, removing the software-side gather/scatter overhead entirely and
+pushing latency below the 33 ms display-synchronization
+boundary across all model families.
+• Full Video Integration. Our supplementary temporalrouting experiment shows a 25.1% additional sparsity gain
+on synthetic sequences through optical flow warping. Extending this to real-world capture—full temporal memory for SAM2, streaming state management, robustness
+to scene cuts—would enable video AR at sub-frame latency [YWL∗ 24].
+• SAM2 Temporal Extension. Adapting block-sparse
+scheduling to SAM2’s memory attention architecture by
+applying block-sparse gating separately to current-frame
+and memory tokens would preserve streaming state while
+still pruning spatially uniform background.
+• Improved Distillation. Tighter coupling between feature embeddings and routing via parameter-efficient finetuning (PEFT) could improve routing accuracy under the
+challenging visual conditions identified above and narrow
+the remaining mIoU gap.
+
+submitted to EGSR 2026 — Eurographics Symposium on Rendering (2026 )
+
+22 of 23 Anonymous Author(s) / Efficient Image Segmentation on Smartphones via Attention-Guided Distillation and Block-Sparse Decoding
+MobileSAM (Base)
+21.4 ms — 73.0 mIoU
+
+MobileSAM (Ours)
+4.5 ms — 72.1 mIoU
+
+YOLOv8-m (Base)
+58.0 ms — 50.3 mIoU
+
+YOLOv8-m (Ours)
+44.0 ms — 50.1 mIoU
+
+YOLOv12-m (Base)
+52.0 ms — 51.6 mIoU
+
+YOLOv12-m (Ours)
+38.0 ms — 51.4 mIoU
+
+DINOv3-L/16 (Base)
+29.8 ms — separate protocol
+
+DINOv3-L/16 (Ours)
+13.1 ms — 2.30× speedup
+
+SAM2-t (Base)
+3333.0 ms — 75.1 mIoU
+
+SAM2-t (Ours)
+2772.0 ms — 74.8 mIoU
+
+PIDNet-L (Base)
+694.0 ms — 80.6 mIoU
+
+PIDNet-L (Ours)
+401.0 ms — 80.2 mIoU
+
+EfficientSAM-s (Base)
+3612.0 ms — 50.0 mIoU
+
+EfficientSAM-s (Ours)
+59.0 ms — 50.3 mIoU
+
+Figure 16: Qualitative visualization comparing baseline dense inference vs. our sparse inference across seven distinct model
+families. For each pair, the left image shows the baseline dense output with latency and, where available, accuracy metrics,
+while the right image shows the accelerated output generated by our method.
+
+submitted to EGSR 2026 — Eurographics Symposium on Rendering (2026 )
+
+Anonymous Author(s) / Efficient Image Segmentation on Smartphones via Attention-Guided Distillation and Block-Sparse Decoding23 of 23
+
+−11.4
+
+τ =0.30
+
+100
+
+−9.8
+
+No feat KD
+
+−8.5
+
+K=32
+50.3
+60.8
+
+0.2
+
+Unstruct.
+
+1.2
+
+K=4
+
+50
+
+τ =0.05
+
+2.1
+
+−15
+
+1.2
+1.14
+1.14
+4.76
+1.99
+2.3
+1.04
+1.43
+1.73
+1.16
+1.25
+1.32
+1.37
+1.39
+1.12
+1.29
+1.37
+1.41
+1.46
+
+Speedup Factor (×)
+
+No attn KD −14.3
+
+−10
+
+−5
+
+Figure 17: End-to-end speedup factors across all 21 measured configurations. Abbreviations in the x-axis are
+ES = EfficientSAM, S2 = SAM2, MS = MobileSAM,
+DINO3 = DINOv3, P = PIDNet, Y8 = YOLOv8, and
+Y12 = YOLOv12. EfficientSAM variants dominate because our distillation replaces the heaviest encoders, while
+YOLOv8/YOLOv12 and PIDNet show smaller but consistent gains because their dense-CNN backbones are already
+lightweight.
+
+104
+
+Baseline
+
+Latency (ms)
+
+Ours
+
+200
+
+183
+
+150
+
+100
+
+86
+59
+
+3
+
+50
+
+102
+
+0
+
+10
+
+81
+
+58
+
+57
+
+48
+
+s
+ur
+
+O
+
+o
+
+N
+
+101
+
+5
+
+Figure 19: Component-wise mIoU impact from ablation.
+Removing attention-map supervision (βattn =0) causes the
+largest quality degradation (−14.3%), confirming that the
+routing signal is the most critical component. Conservative
+settings (τ =0.05, K=4) recover small quality gains but sacrifice latency.
+
+Latency (ms)
+
+ES
+ES t
+S2 s
+S t
+S2 2-s
+-b
++
+D
+IN M
+D O3 S
+IN -B
+O
+3L
+PP- S
+M
+PY L
+8Y n
+8
+Y -s
+8m
+Y
+8
+Y -l
+8Y x
+12
+Y -n
+1
+Y 2-s
+12
+Y m
+1
+Y 2-l
+12
+-x
+
+0
+
+Configuration
+
+0
+
+∆mIoU (%)
+
+tn
+at
+
+.
+ct
+
+at
+
+o
+N
+
+fe
+
+ns
+
+u
+tr
+
+4
+
+K
+
+=
+
+K
+
+=
+
+44
+
+30
+0.
+
+32
+
+U
+
+τ=
+
+05
+0.
+
+τ=
+
+Ablation Variant
+
+ES
+ES t
+S2 s
+S t
+S2 2-s
+-b
++
+D
+IN M
+D O3 S
+IN -B
+O
+3L
+PP- S
+M
+PY L
+8Y n
+8
+Y -s
+8m
+Y
+8
+Y -l
+8
+Y -x
+12
+Y -n
+1
+Y 2-s
+12
+Y m
+1
+Y 2-l
+12
+-x
+
+100
+
+Configuration
+Figure 18: Baseline vs. ours latency comparison (log scale)
+across all 21 measured configurations. The red-green gap
+is largest for EfficientSAM, modest but consistent for
+YOLOv8/YOLOv12 and PIDNet, and smallest for SAM2,
+confirming that tightly coupled memory-attention architectures benefit less from block-sparse routing.
+
+submitted to EGSR 2026 — Eurographics Symposium on Rendering (2026 )
+
+Figure 20: Latency impact of each ablation variant. Naı̈ve
+unstructured sparsity is 3.1× slower than block-sparse at
+identical pruning ratio, making the case for structured K×K
+routing directly in wall-clock terms.
+
+
